@@ -212,6 +212,25 @@ html(f'<div class="hdr"><div class="hdr-ico">↗</div><div><div class="hdr-t">Pe
 tab_tr, tab_bd, tab_all, tab_rules, tab_chk = st.tabs(
     ["Tracker", "Score Breakdown", "All BDMs", "Score Rules", "Data check"])
 
+def area_type_for(emp_id, month) -> str:
+    """Area Type straight from the uploaded Data file (latest non-blank value for the BDM in that month)."""
+    try:
+        cols = {str(c).strip().lower(): c for c in raw_data.columns}
+        c_at, c_id, c_mo = cols.get("area type"), cols.get("ad id"), cols.get("data month")
+        if c_at is None or c_id is None:
+            return "—"
+        d = raw_data[raw_data[c_id].astype(str).str.strip().str.replace(r"\.0$", "", regex=True) == str(emp_id).strip()]
+        if c_mo is not None:
+            label = pd.Timestamp(month).strftime("%b'%y")
+            dm = d[d[c_mo].astype(str).str.strip().str.replace("’", "'") == label]
+            d = dm if len(dm) else d
+        vals = d[c_at].dropna().astype(str).str.strip()
+        vals = vals[vals != ""]
+        return vals.iloc[-1] if len(vals) else "—"
+    except Exception:  # noqa: BLE001
+        return "—"
+
+
 v = None
 with tab_tr:
     # ------------------------------------------------------------- controls
@@ -311,7 +330,7 @@ with tab_tr:
             + kv("EMP ID", v.id) + kv("MANAGER", S.strip_id(LR["manager"]))
             + kv("JOINING DATE", "" if pd.isna(joined) else f"{joined.day} {joined:%b %Y}")
             + kv("FIRST REVIEW", first_rv_txt) + kv("REVIEW PERIOD", rv_period) + kv("SCORE SET", LR["set"])
-            + kv("REGION", LR["region"]) + kv("AREA", LR["area"]) + kv("TERRITORY", LR["territory"])
+            + kv("REGION", LR["region"]) + kv("AREA", LR["area"]) + kv("AREA TYPE", area_type_for(v.id, LR["month"]))
             + '</div></div>'
             f'<div class="scorebox"><div class="t">PERFORMANCE SCORE</div>'
             f'<div class="donut" style="background:conic-gradient(#fff {pct}%,rgba(255,255,255,.28) 0)">'
