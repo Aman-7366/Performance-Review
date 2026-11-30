@@ -8,6 +8,7 @@ from __future__ import annotations
 import inspect
 import io
 import re
+import zipfile
 
 import numpy as np
 import pandas as pd
@@ -16,9 +17,17 @@ import streamlit as st
 import loaders as L
 import scoring as S
 import ui as U
+import extras as X
+
+try:  # PDF export needs: pip install reportlab matplotlib
+    import pdf_report as PR
+    PDF_ERR = None
+except Exception as _e:  # noqa: BLE001
+    PR, PDF_ERR = None, str(_e)
 
 st.set_page_config(page_title="BDM Performance Tracker", page_icon="↗", layout="wide")
 st.markdown(U.CSS, unsafe_allow_html=True)
+st.markdown(X.EXTRA_CSS, unsafe_allow_html=True)
 
 
 # ----------------------------------------------------------------- small helpers
@@ -112,6 +121,8 @@ with st.sidebar:
     up_br = st.file_uploader("3 · Branch Mapping", type=EXT, key="up_br")
     up_q = st.file_uploader("4 · Quest", type=EXT, accept_multiple_files=True, key="up_q")
     up_rv = st.file_uploader("5 · Reviews (optional)", type=EXT, key="up_rv")
+    up_aw = st.file_uploader("6 · BDM of the Month (optional)", type=EXT, accept_multiple_files=True, key="up_aw")
+    up_ac = st.file_uploader("7 · Achievement % (optional)", type=EXT, accept_multiple_files=True, key="up_ac")
     st.caption("Tip: files placed in a `data/` folder next to app.py (named data*, undelivered*, quest*, "
                "branch*, review*) load automatically when nothing is uploaded.")
 
@@ -198,6 +209,18 @@ except Exception as e:  # noqa: BLE001
     warns.append(f"Reviews skipped: {e}")
     reviews = S.prepare_reviews(None)
 
+awards, achievement = None, None
+try:
+    _aw = X.read_files(up_aw)
+    awards = X.prepare_awards(_aw) if _aw is not None else None
+except Exception as e:  # noqa: BLE001
+    warns.append(f"BDM of the Month file skipped: {e}")
+try:
+    _ac = X.read_files(up_ac)
+    achievement = X.prepare_achievement(_ac) if _ac is not None else None
+except Exception as e:  # noqa: BLE001
+    warns.append(f"Achievement % file skipped: {e}")
+
 rules = get_rules()
 monthly = score_all(data, und, quest, branches, rules)
 all_months = sorted(monthly["month"].unique())
@@ -230,6 +253,85 @@ def area_type_for(emp_id, month) -> str:
     except Exception:  # noqa: BLE001
         return "—"
 
+
+# ----------------------------------------------------------------- sidebar: download BDM dashboards as PDF
+def pdf_name(name, emp_id) -> str:
+    """File name = Name-EmpID, e.g. Aman-60117"""
+    nm = re.sub(r"[^A-Za-z0-9]+", "_", S.strip_id(name)).strip("_") or "BDM"
+    return f"{nm}-{emp_id}"
+
+
+@st.cache_data(show_spinner=False, max_entries=500)
+def pdf_for(emp_id, f_lbl, t_lbl, rules_sig, data_sig, x_sig, _f, _t, _monthly, _reviews, _rules, _qmarks, _upto,
+            _awards, _achievement):
+    """One employee's dashboard PDF -> (file name, bytes) or None. Cached, so only built once per selection."""
+    pv = S.build_view(_monthly, _reviews, emp_id, _f, _t)
+    if pv is None or not pv.months:
+        return None
+    b = PR.build_dashboard_pdf(pv, S=S, rules=_rules, qmarks=_qmarks,
+                               area_type=area_type_for(pv.id, pv.latest_row["month"]), data_upto=_upto,
+                               awards=X.awards_for(_awards, pv.id, pv.months),
+                               target=X.target_series(_achievement, pv.id, pv.months))
+    return f"{pdf_name(pv.name, pv.id)}.pdf", b
+
+
+with st.sidebar:
+    st.markdown("---")
+    st.markdown("### Download dashboards (PDF)")
+    if PR is None:
+        st.warning(f"PDF export is unavailable: {PDF_ERR}. Run `pip install reportlab matplotlib`.")
+    elif not len(lst):
+        st.caption("No BDMs to export.")
+    else:
+        _names = dict(zip(lst["id"], lst["name"]))
+        _sel = st.multiselect("Employees (select one or many)", list(_names.keys()),
+                              format_func=lambda i: f"{S.strip_id(_names[i])}-{i}", key="pdf_emps")
+        _paste = st.text_area("…or paste Emp IDs here", key="pdf_paste", height=100,
+                              placeholder="One per line, or separated by commas / spaces.\nYou can paste a column straight from Excel.")
+        _toks = list(dict.fromkeys(t.strip().removesuffix(".0") for t in re.split(r"[,\s;|]+", _paste) if t.strip()))
+        _valid = [t for t in _toks if t in _names]
+        _unknown = [t for t in _toks if t not in _names]
+        pdf_ids = list(dict.fromkeys(list(_sel) + _valid))      # dropdown picks + pasted IDs, no duplicates
+        if _toks:
+            st.caption(f"{len(_valid)} of {len(_toks)} pasted IDs found.")
+        if _unknown:
+            st.warning("Not found (or not a listed BDM): " + ", ".join(_unknown[:40])
+                       + (f" … +{len(_unknown) - 40} more" if len(_unknown) > 40 else ""))
+        _ml = [m.strftime("%b %Y") for m in all_months]
+        pc1, pc2 = st.columns(2)
+        pdf_from = pc1.selectbox("From", ["Start"] + _ml, key="pdf_from")
+        pdf_to = pc2.selectbox("To", _ml + ["Latest"], index=len(_ml), key="pdf_to")
+        _pf = None if pdf_from == "Start" else all_months[_ml.index(pdf_from)]
+        _pt = None if pdf_to == "Latest" else all_months[_ml.index(pdf_to)]
+
+        if not pdf_ids:
+            st.caption("Pick at least one employee and the download button appears.")
+        else:
+            _dsig = (len(monthly), round(float(monthly["score"].sum()), 4))
+            _rsig = repr(rules)
+            _xsig = (X.sig(awards), X.sig(achievement))
+            _files, _skipped = [], []
+            with st.spinner(f"Preparing {len(pdf_ids)} PDF(s) ..."):
+                for _id in pdf_ids:
+                    try:
+                        _r = pdf_for(_id, pdf_from, pdf_to, _rsig, _dsig, _xsig, _pf, _pt, monthly, reviews, rules,
+                                     qmarks, mfmt(latest_month), awards, achievement)
+                    except Exception as e:  # noqa: BLE001
+                        st.error(f"{S.strip_id(_names[_id])}-{_id}: could not build PDF ({e})")
+                        continue
+                    (_files if _r else _skipped).append(_r if _r else _id)
+            for _id in _skipped:
+                st.warning(f"{S.strip_id(_names[_id])}-{_id}: no data in the chosen months.")
+            if len(_files) == 1:
+                st.download_button(f"⬇ Download {_files[0][0]}", _files[0][1], _files[0][0],
+                                   "application/pdf", key="pdf_dl")
+            elif len(_files) > 1:
+                _zb = io.BytesIO()
+                with zipfile.ZipFile(_zb, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for fn, b in _files:
+                        zf.writestr(fn, b)
+                st.download_button(f"⬇ Download {len(_files)} PDFs (ZIP)", _zb.getvalue(),
+                                   f"Dashboards_{len(_files)}_employees.zip", "application/zip", key="pdf_dl")
 
 v = None
 with tab_tr:
@@ -340,6 +442,10 @@ with tab_tr:
             f'<div class="delta">{delta_txt}</div><div class="csub">{delta_sub}</div>'
             f'<div class="lbl" style="margin-top:14px">MONTHLY REVIEW CYCLE &nbsp;·&nbsp; {cyc_txt}</div>'
             f'<div class="cycle">{chips}</div></div></div>')
+
+        # ------------------------------------------------------------- BDM of the Month + Target achievement
+        X.render_awards(awards, v.id, v.months)
+        X.render_target(achievement, v.id, v.months, labels, show_fig)
 
         # ------------------------------------------------------------- 01 at a glance
         html('<div class="sec">01 · SELECTED PERIOD AT A GLANCE</div>')
