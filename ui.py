@@ -66,6 +66,8 @@ section[data-testid="stSidebar"] {{ background:#F4F7F4; }}
 .stat.hl .lbl, .stat.hl .sm {{ color:#fff; }}
 .stat .big {{ font-family:{FONT_SERIF}; font-size:22px; font-weight:700; }}
 .stat .sm {{ font-size:10.5px; color:{MUTED}; }}
+.mtw {{ overflow-x:auto; }}
+.mt.wide td, .mt.wide th {{ white-space:nowrap; padding:4px 5px; }}
 .mt {{ width:100%; border-collapse:collapse; font-size:12px; margin-top:6px; }}
 .mt th {{ font-size:9.5px; letter-spacing:.1em; color:{MUTED}; font-weight:600; text-align:center; padding:4px 3px;
   border-bottom:1px solid #e3ebe4; }}
@@ -77,19 +79,19 @@ section[data-testid="stSidebar"] {{ background:#F4F7F4; }}
 .fr {{ display:flex; align-items:center; margin:4px 0; }}
 .fr .bar {{ background:{MID}; color:#fff; font-size:11px; padding:5px 8px; display:flex; justify-content:space-between;
   font-weight:600; }}
-.rings {{ display:flex; justify-content:space-around; margin:10px 0 6px 0; }}
+.rings {{ display:flex; flex-wrap:wrap; justify-content:space-around; gap:10px 4px; margin:10px 0 6px 0; }}
 .ringc {{ text-align:center; font-size:10px; color:{MUTED}; }}
 .ring {{ width:62px; height:62px; border-radius:50%; display:flex; align-items:center; justify-content:center;
   margin:0 auto 4px auto; }}
 .ring-in {{ width:44px; height:44px; border-radius:50%; background:#fff; display:flex; align-items:center;
   justify-content:center; font-size:11px; font-weight:700; color:{INK}; }}
-.dotsrow {{ display:flex; justify-content:space-around; margin:10px 0 6px 0; }}
+.dotsrow {{ display:flex; flex-wrap:wrap; justify-content:space-around; gap:12px 6px; margin:10px 0 6px 0; }}
 .dotsc {{ text-align:center; font-size:10.5px; color:{MUTED}; }}
 .dgrid {{ display:grid; grid-template-columns:repeat(3,14px); gap:4px; justify-content:center; margin-bottom:6px; }}
 .dot {{ width:12px; height:12px; border-radius:50%; border:1.5px solid {GREY}; }}
 .dot.on {{ background:{GREEN}; border-color:{GREEN}; }}
 .dot.on2 {{ background:{GREEN}; border-color:{GREEN}; }}
-.qrow {{ display:flex; justify-content:space-around; text-align:center; margin-top:8px; }}
+.qrow {{ display:flex; flex-wrap:wrap; justify-content:space-around; gap:10px 6px; text-align:center; margin-top:8px; }}
 .qrow .m {{ font-size:10px; color:{MUTED}; letter-spacing:.1em; }}
 .qrow .stt {{ font-size:11px; font-weight:700; margin-top:4px; }}
 .qrow .stt.q {{ color:{DGREEN}; }}
@@ -136,12 +138,12 @@ def legend(items) -> str:
 
 def month_table(labels, rows, nd=0) -> str:
     """rows: [(label, colour, [values...])]; values None/NaN -> '—'."""
-    h = '<table class="mt"><tr><th>MONTH</th>' + "".join(f"<th>{esc(l)}</th>" for l in labels) + "</tr>"
+    h = f'<div class="mtw"><table class="mt{" wide" if len(labels) > 7 else ""}"><tr><th>MONTH</th>' + "".join(f"<th>{esc(l)}</th>" for l in labels) + "</tr>"
     for name, col, vals in rows:
         sq = f'<span class="sq" style="background:{col}"></span>' if col else ""
         h += f"<tr><td>{sq}{esc(name)}</td>" + "".join(
             f"<td>{fnum(v, nd) if not isinstance(v, str) else esc(v)}</td>" for v in vals) + "</tr>"
-    return h + "</table>"
+    return h + "</table></div>"
 
 
 def rings(labels, shares, subs) -> str:
@@ -175,10 +177,31 @@ def branch_dots(labels, mapped, visited) -> str:
 
 
 # ---------------------------------------------------------------- plotly charts
+def _nx(fig) -> int:
+    """How many months (x positions) the figure has."""
+    for t in fig.data:
+        x = getattr(t, "x", None)
+        if x is not None:
+            return len(x)
+    return 0
+
+
+def _seg(v, d=0) -> str:
+    """Label for a stacked segment: blank for zero / missing, so no stray 0s sit on top of each other."""
+    return "" if (v is None or v != v or v <= 0) else fnum(v, d, "")
+
+
+def _txtcol(c) -> str:
+    return INK if c in (LIGHT, GREY) else "#fff"
+
+
 def _base(fig, h=260, legend_on=True):
+    many = _nx(fig) > 8              # many months: taller chart and bigger type so every value stays readable
+    if many:
+        h = int(h * 1.3)
     fig.update_layout(
         height=h, margin=dict(l=8, r=8, t=24 if legend_on else 8, b=8), paper_bgcolor="#fff", plot_bgcolor="#fff",
-        font=dict(family=FONT_SANS, size=11, color=INK), showlegend=legend_on, bargap=0.45,
+        font=dict(family=FONT_SANS, size=12 if many else 11, color=INK), showlegend=legend_on, bargap=0.45,
         legend=dict(orientation="h", y=1.12, x=0, font=dict(size=10)))
     fig.update_xaxes(showgrid=False, showline=True, linecolor="#222", ticks="", type="category")
     fig.update_yaxes(gridcolor="#e8eee9", zeroline=False, ticks="")
@@ -200,7 +223,8 @@ def fig_stack(labels, series):
     fig = go.Figure()
     for n, c, v in series:
         fig.add_bar(x=labels, y=[clean(x) for x in v], name=n, marker_color=c,
-                    text=[fnum(x, 0, "") for x in v], textposition="inside", textfont=dict(color="#fff", size=10))
+                    text=[_seg(x, 0) for x in v], textposition="inside", insidetextanchor="middle",
+                    textangle=0, constraintext="none", textfont=dict(color=_txtcol(c), size=11))
     fig.update_layout(barmode="stack")
     return _base(fig, 250)
 
@@ -209,13 +233,38 @@ def fig_stack_dec(labels, series, d=1):
     fig = go.Figure()
     for n, c, v in series:
         fig.add_bar(x=labels, y=[clean(x) for x in v], name=n, marker_color=c,
-                    text=[fnum(x, d, "") for x in v], textposition="inside", textfont=dict(color="#fff", size=10))
+                    text=[_seg(x, d) for x in v], textposition="inside", insidetextanchor="middle",
+                    textangle=0, constraintext="none", textfont=dict(color=_txtcol(c), size=11))
     fig.update_layout(barmode="stack")
     return _base(fig, 250)
 
 
+def _bars_line_split(labels, bars, line, line_name):
+    """Many months: columns on top, the line in its own panel below, so labels never sit on each other."""
+    from plotly.subplots import make_subplots
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.68, 0.32], vertical_spacing=0.09)
+    top = 1
+    for n, c, v in bars:
+        fig.add_bar(x=labels, y=[clean(x) for x in v], name=n, marker_color=c,
+                    text=[fnum(x, 0, "") for x in v], textposition="outside", textfont=dict(size=11),
+                    cliponaxis=False, row=1, col=1)
+        top = max([top] + [x for x in v if isnum(x)])
+    fig.add_scatter(x=labels, y=[clean(x) for x in line], name=line_name, mode="lines+markers+text",
+                    text=[fnum(x, 0, "") for x in line], textposition="top center", connectgaps=False,
+                    textfont=dict(size=11), cliponaxis=False,
+                    line=dict(color=INK, width=2, dash="dash"), marker=dict(size=7, color=INK), row=2, col=1)
+    lm = max([1] + [x for x in line if isnum(x)])
+    fig.update_layout(barmode="group", bargroupgap=0.05)
+    _base(fig, 330)
+    fig.update_yaxes(range=[0, top * 1.2 + 1], row=1, col=1)
+    fig.update_yaxes(range=[0, lm * 1.45 + 1], row=2, col=1, title_text=line_name, title_font=dict(size=11))
+    return fig
+
+
 def fig_bars_line(labels, bars, line, line_name):
     """bars: [(name, colour, values)] grouped columns + one line (secondary look, same axis)."""
+    if len(labels) > 6:
+        return _bars_line_split(labels, bars, line, line_name)
     fig = go.Figure()
     for n, c, v in bars:
         fig.add_bar(x=labels, y=[clean(x) for x in v], name=n, marker_color=c,
@@ -250,7 +299,10 @@ def fig_lollipop(labels, values, name):
 def fig_sales_stack(labels, vis, notvis):
     fig = go.Figure()
     fig.add_bar(x=labels, y=[clean(x) for x in vis], name="Visited customers", marker_color=GREEN,
-                text=[fnum(x, 1, "") for x in vis], textposition="inside", textfont=dict(color="#fff", size=10))
-    fig.add_bar(x=labels, y=[clean(x) for x in notvis], name="Not visited", marker_color=INK)
+                text=[_seg(x, 1) for x in vis], textposition="inside", insidetextanchor="middle",
+                textangle=0, constraintext="none", textfont=dict(color="#fff", size=11))
+    fig.add_bar(x=labels, y=[clean(x) for x in notvis], name="Not visited", marker_color=INK,
+                text=[_seg(x, 1) for x in notvis], textposition="inside", insidetextanchor="middle",
+                textangle=0, constraintext="none", textfont=dict(color="#fff", size=11))
     fig.update_layout(barmode="stack")
     return _base(fig, 250)

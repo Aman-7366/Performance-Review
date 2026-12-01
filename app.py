@@ -38,6 +38,13 @@ def stretch(fn, *a, **k):
     return fn(*a, use_container_width=True, **k)
 
 
+def cols(spec, wide=False):
+    """Side-by-side columns, or - with many months - one full-width container per card."""
+    if not wide:
+        return st.columns(spec)
+    return [st.container() for _ in range(len(spec) if isinstance(spec, (list, tuple)) else spec)]
+
+
 def show_fig(fig):
     stretch(st.plotly_chart, fig, config={"displayModeBar": False})
 
@@ -123,6 +130,9 @@ with st.sidebar:
     up_rv = st.file_uploader("5 · Reviews (optional)", type=EXT, key="up_rv")
     up_aw = st.file_uploader("6 · BDM of the Month (optional)", type=EXT, accept_multiple_files=True, key="up_aw")
     up_ac = st.file_uploader("7 · Achievement % (optional)", type=EXT, accept_multiple_files=True, key="up_ac")
+    up_tk = st.file_uploader("8 · Corporate Task (optional)", type=EXT, accept_multiple_files=True, key="up_tk")
+    up_mv = st.file_uploader("9 · BDM Transfer & Revoked (optional)", type=EXT, accept_multiple_files=True, key="up_mv",
+                             help="One workbook with the Transferred BDMs and Revoked Resignations sheets.")
     st.caption("Tip: files placed in a `data/` folder next to app.py (named data*, undelivered*, quest*, "
                "branch*, review*) load automatically when nothing is uploaded.")
 
@@ -209,7 +219,7 @@ except Exception as e:  # noqa: BLE001
     warns.append(f"Reviews skipped: {e}")
     reviews = S.prepare_reviews(None)
 
-awards, achievement = None, None
+awards, achievement, tasks, moves = None, None, None, None
 try:
     _aw = X.read_files(up_aw)
     awards = X.prepare_awards(_aw) if _aw is not None else None
@@ -220,6 +230,15 @@ try:
     achievement = X.prepare_achievement(_ac) if _ac is not None else None
 except Exception as e:  # noqa: BLE001
     warns.append(f"Achievement % file skipped: {e}")
+try:
+    _tk = X.read_files(up_tk)
+    tasks = X.prepare_tasks(_tk) if _tk is not None else None
+except Exception as e:  # noqa: BLE001
+    warns.append(f"Corporate Task file skipped: {e}")
+try:
+    moves = X.prepare_moves(up_mv)
+except Exception as e:  # noqa: BLE001
+    warns.append(f"BDM Transfer & Revoked file skipped: {e}")
 
 rules = get_rules()
 monthly = score_all(data, und, quest, branches, rules)
@@ -263,7 +282,7 @@ def pdf_name(name, emp_id) -> str:
 
 @st.cache_data(show_spinner=False, max_entries=500)
 def pdf_for(emp_id, f_lbl, t_lbl, rules_sig, data_sig, x_sig, _f, _t, _monthly, _reviews, _rules, _qmarks, _upto,
-            _awards, _achievement):
+            _awards, _achievement, _tasks=None, _moves=None):
     """One employee's dashboard PDF -> (file name, bytes) or None. Cached, so only built once per selection."""
     pv = S.build_view(_monthly, _reviews, emp_id, _f, _t)
     if pv is None or not pv.months:
@@ -271,7 +290,9 @@ def pdf_for(emp_id, f_lbl, t_lbl, rules_sig, data_sig, x_sig, _f, _t, _monthly, 
     b = PR.build_dashboard_pdf(pv, S=S, rules=_rules, qmarks=_qmarks,
                                area_type=area_type_for(pv.id, pv.latest_row["month"]), data_upto=_upto,
                                awards=X.awards_for(_awards, pv.id, pv.months),
-                               target=X.target_series(_achievement, pv.id, pv.months))
+                               target=X.target_series(_achievement, pv.id, pv.months),
+                               tasks=X.task_series(_tasks, pv.id, pv.months),
+                               moves=X.moves_display(_moves, pv.id))
     return f"{pdf_name(pv.name, pv.id)}.pdf", b
 
 
@@ -309,13 +330,13 @@ with st.sidebar:
         else:
             _dsig = (len(monthly), round(float(monthly["score"].sum()), 4))
             _rsig = repr(rules)
-            _xsig = (X.sig(awards), X.sig(achievement))
+            _xsig = (X.sig(awards), X.sig(achievement), X.sig(tasks), X.moves_sig(moves))
             _files, _skipped = [], []
             with st.spinner(f"Preparing {len(pdf_ids)} PDF(s) ..."):
                 for _id in pdf_ids:
                     try:
                         _r = pdf_for(_id, pdf_from, pdf_to, _rsig, _dsig, _xsig, _pf, _pt, monthly, reviews, rules,
-                                     qmarks, mfmt(latest_month), awards, achievement)
+                                     qmarks, mfmt(latest_month), awards, achievement, tasks, moves)
                     except Exception as e:  # noqa: BLE001
                         st.error(f"{S.strip_id(_names[_id])}-{_id}: could not build PDF ({e})")
                         continue
@@ -370,6 +391,7 @@ with tab_tr:
 
     if v is not None:
         n = len(v.months)
+        wide = n > 8          # many months: one full-width card per row so every chart value stays readable
         labels = v.labels
         last = n - 1
         LR = v.latest_row
@@ -390,6 +412,7 @@ with tab_tr:
         i_max = scores.index(s_max) if nums else None
         i_min = scores.index(s_min) if nums else None
         last_lbl = mfmt(v.months[last])
+        first_lbl = mfmt(v.months[0], "%b %Y" if v.months[0].year != v.months[last].year else "%b")
 
         remarks = ("" if v.first_review is None else str(v.first_review["remarks"])).lower()
 
@@ -443,15 +466,17 @@ with tab_tr:
             f'<div class="lbl" style="margin-top:14px">MONTHLY REVIEW CYCLE &nbsp;·&nbsp; {cyc_txt}</div>'
             f'<div class="cycle">{chips}</div></div></div>')
 
-        # ------------------------------------------------------------- BDM of the Month + Target achievement
+        # ------------------------------------------------------------- BDM of the Month, Corporate tasks, Target achievement
         X.render_awards(awards, v.id, v.months)
+        X.render_tasks(tasks, v.id, v.months, labels, show_fig)
         X.render_target(achievement, v.id, v.months, labels, show_fig)
+        X.render_moves(moves, v.id)
 
         # ------------------------------------------------------------- 01 at a glance
         html('<div class="sec">01 · SELECTED PERIOD AT A GLANCE</div>')
-        html(f'<div class="sec-h">{mfmt(v.months[0], "%b")} → {last_lbl}: overall score, sales and customer portfolio</div>')
+        html(f'<div class="sec-h">{first_lbl} → {last_lbl}: overall score, sales and customer portfolio</div>')
 
-        a, b = st.columns([1.65, 1])
+        a, b = cols([1.65, 1], wide)
         with a.container(border=True):
             html('<div class="ct">Performance score by month<span class="tag">out of 100 · each month scored on its own</span></div>')
             show_fig(U.fig_score(labels, scores))
@@ -480,7 +505,7 @@ with tab_tr:
                      for name, val, w, c in (("Leads created", tl, 100, U.DGREEN),
                                              ("Opportunities created", to_, to_ / mx * 100, U.MID),
                                              ("Closed won", tw, tw / mx * 100, U.LIGHT)))
-                 + f'</div><div class="csub">Total for {mfmt(v.months[0], "%b")} – {last_lbl}</div>')
+                 + f'</div><div class="csub">Total for {first_lbl} – {last_lbl}</div>')
             html(U.month_table(labels, [("Leads created", None, leads), ("Opportunities", None, opps),
                                         ("Closed won", None, won), ("Leads pending > 1 mo", None, col("leads_pending")),
                                         ("Gross sales (₹ L)", None, col("gross"))], 0))
@@ -491,7 +516,11 @@ with tab_tr:
         cm = col("cust_mapped")
         sv, sn = col("sales_met"), col("sales_notmet")
         gross, wbs = col("gross"), col("waybills")
-        p1, p2, p3 = st.columns([1, 2, 2])
+        if wide:
+            p1, p2 = st.columns([1, 2])
+            p3 = st.container()
+        else:
+            p1, p2, p3 = st.columns([1, 2, 2])
         with p1.container(border=True):
             html('<div class="ct">Customer portfolio</div><div class="csub">Customers mapped to this BDM, their sales and waybills</div>')
             earlier = "  ·  ".join(f"{labels[i]} {U.fnum(cm[i])}" for i in range(n - 1)) if n > 1 else ""
@@ -537,7 +566,7 @@ with tab_tr:
         esc, appt, pick_ = col("esc"), col("appt"), col("pickup")
         bm, bv = col("branches_mapped"), col("branch_visits")
 
-        r1a, r1b = st.columns(2)
+        r1a, r1b = cols(2, wide)
         with r1a.container(border=True):
             html(ct("Attendance", "STACKED DAYS", flagged("attendance", "late", "timing", "absent")))
             html(U.legend([("On-time days", U.GREEN), ("Half days", U.LIGHT), ("Absent days", U.INK)]))
@@ -554,7 +583,7 @@ with tab_tr:
                                         ("Quality", U.LIGHT, qual)]))
             html(summary([("journeys", jour), ("Log a Call", lac), ("quality events", qual)]))
 
-        r2a, r2b = st.columns(2)
+        r2a, r2b = cols(2, wide)
         with r2a.container(border=True):
             html(ct("Customers Mapped & Visited", "RINGS", flagged("customer visit", "customer")))
             html(U.legend([("Share of mapped customers visited", U.GREEN)]))
@@ -572,7 +601,7 @@ with tab_tr:
             html(U.month_table(labels, [("Pending", U.INK, pend), ("Submission", U.GREEN, subm)]))
             html(summary([("pending", pend), ("submission tasks", subm)]))
 
-        r3a, r3b = st.columns(2)
+        r3a, r3b = cols(2, wide)
         with r3a.container(border=True):
             html(ct("Waybill Escalations", "TREND LINE", flagged("escalation")))
             show_fig(U.fig_line(labels, esc, "Escalations", U.INK, 0))
@@ -586,7 +615,7 @@ with tab_tr:
             html(U.month_table(labels, [("Visits", U.GREEN, bv), ("Mapped", U.GREY, bm)]))
             html(summary([("branch visits", bv), ("mapped", bm)]))
 
-        r4a, r4b = st.columns(2)
+        r4a, r4b = cols(2, wide)
         with r4a.container(border=True):
             html(ct("Appointment Delivery", "TREND LINE", flagged("appointment")))
             show_fig(U.fig_line(labels, appt, "Appointment deliveries", U.INK, 0))
@@ -598,7 +627,7 @@ with tab_tr:
             html(U.month_table(labels, [("Pickups", U.GREEN, pick_)]))
             html(summary([("pickup requests", pick_)]))
 
-        r5a, r5b = st.columns(2)
+        r5a, r5b = cols(2, wide)
         with r5a.container(border=True):
             html(ct("Excellence Quest", "QUEST MARKS", flagged("quest")))
             qm = []

@@ -398,7 +398,7 @@ def compute_monthly(data: pd.DataFrame, undel: pd.DataFrame, quest: pd.DataFrame
 class BDMView:
     id: str
     name: str
-    months: list  # up to 6 Timestamps in the window
+    months: list  # every month in the chosen From/To range (as many as the data has)
     rows: list    # DataFrame row (Series) or None per month
     latest_row: pd.Series
     first_month: pd.Timestamp
@@ -415,7 +415,8 @@ class BDMView:
 
     @property
     def labels(self):
-        return [m.strftime("%b") for m in self.months]
+        multi = len({m.year for m in self.months}) > 1      # add the year once the view crosses a year
+        return [m.strftime("%b %y" if multi else "%b") for m in self.months]
 
 
 def build_view(monthly: pd.DataFrame, reviews: pd.DataFrame, bdm_id: str,
@@ -428,10 +429,10 @@ def build_view(monthly: pd.DataFrame, reviews: pd.DataFrame, bdm_id: str,
     to_m = to_month if to_month is not None else latest_month
     from_m = from_month if from_month is not None else pd.Timestamp(1900, 1, 1)
     end = min(to_m, bdm_last)
-    start = max(from_m, bdm_first, end - pd.DateOffset(months=5))
+    start = max(from_m, bdm_first)          # no fixed window: every month in the chosen range
     months = []
     cur = start
-    while cur <= end and len(months) < 6:
+    while cur <= end:
         months.append(cur)
         cur = cur + pd.DateOffset(months=1)
     by_month = {r["month"]: r for _, r in b.iterrows()}
@@ -455,13 +456,13 @@ def listed_bdms(monthly: pd.DataFrame) -> pd.DataFrame:
     return l.sort_values("sort").reset_index(drop=True)
 
 
-def all_bdm_table(monthly: pd.DataFrame, n_months: int = 12) -> pd.DataFrame:
+def all_bdm_table(monthly: pd.DataFrame, n_months: int | None = None) -> pd.DataFrame:
     latest = monthly["month"].max()
     earliest = monthly["month"].min()
-    first = max(earliest, latest - pd.DateOffset(months=11))
+    first = earliest if n_months is None else max(earliest, latest - pd.DateOffset(months=n_months - 1))
     months = []
     cur = first
-    while cur <= latest and len(months) < n_months:
+    while cur <= latest:
         months.append(cur)
         cur = cur + pd.DateOffset(months=1)
     lst = listed_bdms(monthly)

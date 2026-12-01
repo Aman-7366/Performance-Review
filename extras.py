@@ -43,6 +43,28 @@ EXTRA_CSS = f"""
 .ta-stat .l{{font-size:10.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;opacity:.85}}
 .ta-stat .b{{font-family:Georgia,'Source Serif Pro',serif;font-size:34px;font-weight:700;line-height:1.1;margin:4px 0}}
 .ta-stat .s{{font-size:12px;opacity:.85}}
+.mv-grid{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
+.mv-pan{{border:1px solid rgba(0,0,0,.14);background:#fff;padding:12px 14px}}
+.mv-h{{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}}
+.mv-t{{font-size:10.5px;font-weight:700;letter-spacing:.1em;text-transform:uppercase}}
+.mv-pill{{font-size:9px;font-weight:700;letter-spacing:.12em;padding:3px 8px;border-radius:2px;background:{GREEN};color:#fff}}
+.mv-pill.off{{background:#dfe7e1;color:#5A635D}}
+.mv-rec{{border-top:1px solid #e3ebe4;padding:10px 0 2px}}
+.mv-rec.first{{border-top:none;padding-top:2px}}
+.mv-date{{font-size:10px;letter-spacing:.1em;color:#5A635D;margin-bottom:6px;font-weight:600}}
+.mv-hd{{display:grid;grid-template-columns:78px 1fr 22px 1fr;gap:6px;font-size:9px;letter-spacing:.12em;color:#5A635D;font-weight:600;margin-bottom:3px}}
+.mv-row{{display:grid;grid-template-columns:78px 1fr 22px 1fr;align-items:center;gap:6px;margin-bottom:6px}}
+.mv-k{{font-size:9.5px;letter-spacing:.12em;color:#5A635D;font-weight:600}}
+.mv-box{{border:1px solid #cfd8d0;padding:6px 8px;font-family:Georgia,'Source Serif Pro',serif;font-size:14px;font-weight:700;line-height:1.2}}
+.mv-box.to{{background:{DGREEN};border-color:{DGREEN};color:#fff}}
+.mv-arr{{text-align:center;color:#5A635D;font-size:15px}}
+.mv-empty{{font-size:12px;color:#5A635D;padding:4px 0 8px}}
+.mv-dates{{display:grid;grid-template-columns:1fr 22px 1fr;align-items:center;gap:6px}}
+.mv-dbox{{border:1px solid rgba(0,0,0,.14);padding:10px 12px}}
+.mv-dbox.hl{{background:{DGREEN};border-color:{DGREEN};color:#fff}}
+.mv-dbox .l{{font-size:9.5px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;opacity:.85}}
+.mv-dbox .b{{font-family:Georgia,'Source Serif Pro',serif;font-size:20px;font-weight:700;margin-top:4px}}
+.mv-sub{{font-size:11px;color:#5A635D;margin-top:6px}}
 </style>
 """
 
@@ -130,6 +152,41 @@ def prepare_awards(df: pd.DataFrame | None) -> pd.DataFrame:
     return out.drop_duplicates(["id", "category", "period"]).reset_index(drop=True)
 
 
+def prepare_tasks(df: pd.DataFrame | None) -> pd.DataFrame:
+    """Corporate Task file: E CODE | EMPLOYEE NAME | CREATED | COMPLETED | COMPLETED % | MONTH."""
+    cols = ["id", "name", "created", "completed", "pct", "period"]
+    if df is None or not len(df):
+        return pd.DataFrame(columns=cols)
+    c_id = _col(df, "e code", "ecode", "emp id", "ad id")
+    c_nm = _col(df, "employee name", "name", required=False)
+    c_cr = _col(df, "created")
+    c_co = _col(df, "completed")
+    c_pc = _col(df, "completed %", "completed%", "completion", "percent", required=False)
+    if c_pc == c_co:
+        c_pc = None
+    c_mo = _col(df, "month")
+    created = pd.to_numeric(df[c_cr], errors="coerce")
+    completed = pd.to_numeric(df[c_co], errors="coerce")
+    computed = (completed / created.where(created > 0)) * 100
+    if c_pc is not None:
+        raw = df[c_pc]
+        pct = pd.to_numeric(raw.astype(str).str.replace("%", "", regex=False).str.strip(), errors="coerce")
+        # Excel stores 80% as 0.8 - scale up when the whole column looks like fractions
+        if not raw.astype(str).str.contains("%").any() and pct.notna().any() and pct.max() <= 1:
+            pct = pct * 100
+        pct = computed.fillna(pct)          # created/completed is exact; the file's % only fills the gaps
+    else:
+        pct = computed
+    out = pd.DataFrame({
+        "id": df[c_id].map(_id),
+        "name": df[c_nm].astype(str).str.strip() if c_nm else "",
+        "created": created, "completed": completed, "pct": pct,
+        "period": df[c_mo].map(parse_month),
+    })
+    out = out[out["period"].notna()]
+    return out.drop_duplicates(["id", "period"], keep="last").reset_index(drop=True)
+
+
 def prepare_achievement(df: pd.DataFrame | None) -> pd.DataFrame:
     cols = ["id", "name", "pct", "period"]
     if df is None or not len(df):
@@ -212,6 +269,21 @@ def target_series(ach: pd.DataFrame | None, emp_id, months):
     for m in months:
         p = pd.Timestamp(m).to_period("M")
         out.append(float(mine[p]) if p in mine.index else None)
+    return out
+
+
+def task_series(tasks: pd.DataFrame | None, emp_id, months):
+    """{'created': [...], 'completed': [...], 'pct': [...]} per month in view (None = no row). None = no file."""
+    if tasks is None:
+        return None
+    mine = tasks[tasks["id"] == _id(emp_id)].set_index("period")
+    out = {"created": [], "completed": [], "pct": []}
+    for m in months:
+        p = pd.Timestamp(m).to_period("M")
+        r = mine.loc[p] if p in mine.index else None
+        for k in out:
+            x = None if r is None else r[k]
+            out[k].append(None if x is None or pd.isna(x) else float(x))
     return out
 
 
@@ -311,3 +383,244 @@ def render_target(ach: pd.DataFrame | None, emp_id, months, labels, show_fig) ->
                 f'<div class="ta-stat"><div class="l">MONTHS ON TARGET</div>'
                 f'<div class="b">{on_t} of {len(got)}</div><div class="s">at 100% or more</div></div>'
                 '</div>', unsafe_allow_html=True)
+
+
+# --------------------------------------------------------------------------- corporate tasks
+def render_tasks(tasks: pd.DataFrame | None, emp_id, months, labels, show_fig) -> None:
+    ser = task_series(tasks, emp_id, months)
+    if ser is None:
+        return
+    cr, co, pc = ser["created"], ser["completed"], ser["pct"]
+    has = [cr[i] is not None or co[i] is not None for i in range(len(labels))]
+
+    with st.container(border=True):
+        hc1, hc2 = st.columns([1.2, 1])
+        hc1.markdown('<div class="ct" style="font-size:22px">Corporate tasks</div>', unsafe_allow_html=True)
+        hc2.markdown('<div style="text-align:right;font-size:11px;letter-spacing:.08em;margin-top:10px">'
+                     'TASKS CREATED VS COMPLETED · EACH MONTH ON ITS OWN</div>', unsafe_allow_html=True)
+        if not any(has):
+            st.caption("No corporate task data for this BDM in the selected period.")
+            return
+
+        a, b = st.columns([1.75, 1])
+        with a:
+            st.markdown(
+                '<div class="ta-legend">'
+                f'<span><i style="background:{LIGHT}"></i>Tasks created</span>'
+                f'<span><i style="background:{GREEN}"></i>Tasks completed</span></div>', unsafe_allow_html=True)
+            fig = go.Figure()
+            fig.add_bar(x=labels, y=cr, name="Created", marker_color=LIGHT,
+                        text=[None if x is None else f"{x:.0f}" for x in cr], textposition="outside",
+                        textfont=dict(size=12, color=INK), cliponaxis=False)
+            fig.add_bar(x=labels, y=co, name="Completed", marker_color=GREEN,
+                        text=[None if x is None else f"{x:.0f}" for x in co], textposition="outside",
+                        textfont=dict(size=12, color=INK), cliponaxis=False)
+            top = max([x for x in cr + co if x is not None] + [1]) * 1.2
+            fig.update_layout(
+                height=250, margin=dict(l=10, r=10, t=20, b=10), showlegend=False, barmode="group",
+                paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", bargap=0.3, bargroupgap=0.05,
+                yaxis=dict(range=[0, top], gridcolor="rgba(0,0,0,.08)", zeroline=False,
+                           dtick=1 if top <= 10 else None, tickformat="d"),
+                xaxis=dict(showgrid=False, type="category"))
+            show_fig(fig)
+            st.markdown('<div class="lbl" style="margin-top:2px">COMPLETION % BY MONTH</div>', unsafe_allow_html=True)
+            shares = [None if (not has[i] or pc[i] is None) else max(0.0, min(1.0, pc[i] / 100)) for i in range(len(labels))]
+            subs = ["" if not has[i] else f"{U.fnum(co[i])} of {U.fnum(cr[i])}" for i in range(len(labels))]
+            st.markdown(U.rings(labels, shares, subs), unsafe_allow_html=True)
+
+        with b:
+            tc = sum(x for x in cr if x is not None)
+            td = sum(x for x in co if x is not None)
+            overall = f"{td / tc * 100:.0f}%" if tc > 0 else "—"
+            latest = pc[-1]
+            prev = pc[-2] if len(pc) > 1 else None
+            sub = f"{latest - prev:+.0f} pts vs previous month" if latest is not None and prev is not None else ""
+            st.markdown(
+                '<div class="ta-stats">'
+                f'<div class="ta-stat hl"><div class="l">LATEST · {labels[-1].upper()}</div>'
+                f'<div class="b">{"—" if latest is None else f"{latest:.0f}%"}</div><div class="s">{sub}</div></div>'
+                f'<div class="ta-stat"><div class="l">OVERALL COMPLETION</div><div class="b">{overall}</div>'
+                f'<div class="s">{labels[0]} → {labels[-1]}</div></div>'
+                f'<div class="ta-stat"><div class="l">TASKS CREATED</div><div class="b">{U.fnum(tc)}</div>'
+                f'<div class="s">in the months shown</div></div>'
+                f'<div class="ta-stat"><div class="l">TASKS COMPLETED</div><div class="b">{U.fnum(td)}</div>'
+                f'<div class="s">in the months shown</div></div>'
+                '</div>', unsafe_allow_html=True)
+
+
+# --------------------------------------------------------------------------- transfers & retention
+def _norm(x) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(x).lower())
+
+
+def _ncol(df: pd.DataFrame, *needles: str, required: bool = True):
+    m = {_norm(c): c for c in df.columns}
+    for n in needles:
+        if _norm(n) in m:
+            return m[_norm(n)]
+    for n in needles:
+        for k, c in m.items():
+            if _norm(n) in k:
+                return c
+    if required:
+        raise ValueError(f"column like “{needles[0]}” not found (columns: {', '.join(map(str, df.columns))})")
+    return None
+
+
+def _tables(f):
+    """Every sheet (Excel) or the single table (CSV) of an uploaded file, with the header row found."""
+    raw = f.getvalue()
+    if f.name.lower().endswith(".csv"):
+        raws = [pd.read_csv(io.BytesIO(raw), header=None, dtype=object, encoding_errors="replace")]
+    else:
+        xl = pd.ExcelFile(io.BytesIO(raw))
+        raws = [xl.parse(n, header=None, dtype=object) for n in xl.sheet_names]
+    for r in raws:
+        for i in range(min(len(r), 15)):
+            cells = [_norm(c) for c in r.iloc[i].tolist()]
+            if any(c in ("empcode", "ecode", "empid", "adid") for c in cells):
+                df = r.iloc[i + 1:].copy()
+                df.columns = [str(c).strip() if pd.notna(c) else f"Unnamed: {j}" for j, c in enumerate(r.iloc[i].tolist())]
+                yield df.reset_index(drop=True)
+                break
+
+
+def _txt(series: pd.Series) -> pd.Series:
+    return series.map(lambda x: "" if x is None or (not isinstance(x, str) and pd.isna(x)) else str(x).strip())
+
+
+def _date(x):
+    """A real date -> Timestamp; blank -> None; anything unreadable is kept as the text it was."""
+    if x is None or (not isinstance(x, str) and pd.isna(x)):
+        return None
+    if isinstance(x, str) and not x.strip():
+        return None
+    t = pd.to_datetime(x, dayfirst=True, errors="coerce")
+    return str(x).strip() if pd.isna(t) else t
+
+
+def fmt_date(x) -> str:
+    if x is None:
+        return "—"
+    return x.strftime("%d %b %Y") if isinstance(x, pd.Timestamp) else str(x)
+
+
+def prepare_moves(uploaded) -> dict | None:
+    """BDM Transfer & Revoked workbook (sheets found by their columns, so names do not matter).
+    Transferred : EMP CODE | EMP NAME | PROFILE FROM | PROFILE TO | LOCATION FROM | LOCATION TO | REPORTING DATE
+    Revoked     : EMP CODE | NAME | DATE OF RESIGNATION | Retention Date"""
+    files = as_list(uploaded)
+    if not files:
+        return None
+    tr, rt = [], []
+    for f in files:
+        for df in _tables(f):
+            ncols = {_norm(c) for c in df.columns}
+            if "profilefrom" in ncols:
+                c_id = _ncol(df, "emp code", "e code", "emp id")
+                c_nm = _ncol(df, "emp name", "employee name", "name", required=False)
+                c = {k: _ncol(df, k) for k in ("profile from", "profile to", "location from", "location to")}
+                c_dt = _ncol(df, "reporting date", "date", required=False)
+                for _, r in df.iterrows():
+                    eid = _id(r[c_id]) if pd.notna(r[c_id]) else ""
+                    if eid and eid.lower() != "nan":
+                        tr.append({"id": eid, "name": _txt(pd.Series([r[c_nm]])).iloc[0] if c_nm else "",
+                                   "profile_from": _txt(pd.Series([r[c["profile from"]]])).iloc[0],
+                                   "profile_to": _txt(pd.Series([r[c["profile to"]]])).iloc[0],
+                                   "loc_from": _txt(pd.Series([r[c["location from"]]])).iloc[0],
+                                   "loc_to": _txt(pd.Series([r[c["location to"]]])).iloc[0],
+                                   "date": _date(r[c_dt]) if c_dt else None})
+            elif "retentiondate" in ncols or any(k.startswith("dateofresignation") for k in ncols):
+                c_id = _ncol(df, "emp code", "e code", "emp id")
+                c_nm = _ncol(df, "name", "emp name", "employee name", required=False)
+                c_rs = _ncol(df, "date of resignation", "resignation")
+                c_rt = _ncol(df, "retention date", "retention")
+                for _, r in df.iterrows():
+                    eid = _id(r[c_id]) if pd.notna(r[c_id]) else ""
+                    if eid and eid.lower() != "nan":
+                        rt.append({"id": eid, "name": _txt(pd.Series([r[c_nm]])).iloc[0] if c_nm else "",
+                                   "resigned": _date(r[c_rs]), "retained": _date(r[c_rt])})
+    if not tr and not rt:
+        raise ValueError("no Transferred sheet (PROFILE FROM …) or Revoked sheet (DATE OF RESIGNATION, Retention Date) found")
+    return {"transfers": pd.DataFrame(tr, columns=["id", "name", "profile_from", "profile_to", "loc_from", "loc_to", "date"]),
+            "retentions": pd.DataFrame(rt, columns=["id", "name", "resigned", "retained"])}
+
+
+def moves_for(moves: dict | None, emp_id) -> dict | None:
+    """{'transfers': [...], 'retentions': [...]} for one BDM, oldest first. None = file not uploaded."""
+    if moves is None:
+        return None
+    eid = _id(emp_id)
+
+    def key(r, k):
+        return (r[k] if isinstance(r[k], pd.Timestamp) else pd.Timestamp.max)
+
+    t = [r for r in moves["transfers"].to_dict("records") if r["id"] == eid]
+    q = [r for r in moves["retentions"].to_dict("records") if r["id"] == eid]
+    return {"transfers": sorted(t, key=lambda r: key(r, "date")), "retentions": sorted(q, key=lambda r: key(r, "resigned"))}
+
+
+def moves_sig(moves: dict | None) -> str:
+    if moves is None:
+        return "none"
+    import hashlib
+    return hashlib.md5((moves["transfers"].astype(str).to_csv(index=False)
+                        + moves["retentions"].astype(str).to_csv(index=False)).encode()).hexdigest()
+
+
+def moves_display(moves: dict | None, emp_id) -> dict | None:
+    """moves_for() turned into plain strings, for the PDF."""
+    d = moves_for(moves, emp_id)
+    if d is None:
+        return None
+    return {"transfers": [{**r, "date": "" if r["date"] is None else fmt_date(r["date"])} for r in d["transfers"]],
+            "retentions": [{"resigned": fmt_date(r["resigned"]), "retained": fmt_date(r["retained"]),
+                            "days": retention_days(r)} for r in d["retentions"]]}
+
+
+def retention_days(r):
+    a, b = r.get("resigned"), r.get("retained")
+    return (b - a).days if isinstance(a, pd.Timestamp) and isinstance(b, pd.Timestamp) else None
+
+
+def render_moves(moves: dict | None, emp_id) -> None:
+    data = moves_for(moves, emp_id)
+    if data is None:
+        return
+    e = _html.escape
+    tr, rt = data["transfers"], data["retentions"]
+
+    def pill(on, yes, no):
+        return f'<span class="mv-pill{"" if on else " off"}">{yes if on else no}</span>'
+
+    left = f'<div class="mv-h"><span class="mv-t">Transferred</span>{pill(bool(tr), "TRANSFERRED", "NOT TRANSFERRED")}</div>'
+    if not tr:
+        left += '<div class="mv-empty">No transfer on record for this BDM.</div>'
+    for i, r in enumerate(tr):
+        d = "" if r["date"] is None else f'<div class="mv-date">REPORTED {e(fmt_date(r["date"]).upper())}</div>'
+        left += (f'<div class="mv-rec{" first" if i == 0 else ""}">{d}'
+                 '<div class="mv-hd"><span></span><span>FROM</span><span></span><span>TO</span></div>'
+                 f'<div class="mv-row"><span class="mv-k">PROFILE</span><div class="mv-box">{e(r["profile_from"] or "—")}</div>'
+                 f'<span class="mv-arr">→</span><div class="mv-box to">{e(r["profile_to"] or "—")}</div></div>'
+                 f'<div class="mv-row"><span class="mv-k">LOCATION</span><div class="mv-box">{e(r["loc_from"] or "—")}</div>'
+                 f'<span class="mv-arr">→</span><div class="mv-box to">{e(r["loc_to"] or "—")}</div></div></div>')
+
+    right = f'<div class="mv-h"><span class="mv-t">Retained</span>{pill(bool(rt), "RETAINED", "NOT RESIGNED")}</div>'
+    if not rt:
+        right += '<div class="mv-empty">BDM Not Resigned</div>'
+    for i, r in enumerate(rt):
+        days = retention_days(r)
+        sub = "" if days is None else f'<div class="mv-sub">Retained {days} day{"s" if days != 1 else ""} after the resignation date.</div>'
+        right += (f'<div class="mv-rec{" first" if i == 0 else ""}"><div class="mv-dates">'
+                  f'<div class="mv-dbox"><div class="l">Date of resignation</div><div class="b">{e(fmt_date(r["resigned"]))}</div></div>'
+                  f'<span class="mv-arr">→</span>'
+                  f'<div class="mv-dbox hl"><div class="l">Retention date</div><div class="b">{e(fmt_date(r["retained"]))}</div></div>'
+                  f'</div>{sub}</div>')
+
+    with st.container(border=True):
+        hc1, hc2 = st.columns([1.2, 1])
+        hc1.markdown('<div class="ct" style="font-size:22px">Transfer &amp; retention</div>', unsafe_allow_html=True)
+        hc2.markdown('<div style="text-align:right;font-size:11px;letter-spacing:.08em;margin-top:10px">'
+                     'PROFILE · LOCATION · RESIGNATION</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="mv-grid"><div class="mv-pan">{left}</div><div class="mv-pan">{right}</div></div>',
+                    unsafe_allow_html=True)

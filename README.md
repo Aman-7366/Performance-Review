@@ -31,10 +31,10 @@ rows that are not on row 1 are found for you.
 
 ## Tabs
 
-* **Tracker** – search a name / Emp ID, pick From / To month (up to 6 months in view): profile card,
+* **Tracker** – search a name / Emp ID, pick From / To month (every month in the range is shown, however many the Data file has): profile card,
   score by month, sales funnel, customer portfolio, every review parameter month by month, review notes.
 * **Score Breakdown** – marks earned per parameter and month for the selected BDM, with the rule used.
-* **All BDMs** – every listed BDM × last 12 months, colour-scaled, change vs previous month, filters
+* **All BDMs** – every listed BDM × every month in the Data file, colour-scaled, change vs previous month, filters
   (region / area / manager / score set) and Excel downloads (including every BDM-month with all marks).
 * **Score Rules** – all marks and settings from the workbook's *Score Rules* sheet; edit and everything recalculates.
 * **Data check** – what was loaded, which months have no Quest / Undelivered, BDMs with no branches, row warnings.

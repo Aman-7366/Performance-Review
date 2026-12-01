@@ -9,6 +9,7 @@ Usage:  pdf_bytes = build_dashboard_pdf(view, S=scoring, rules=rules, qmarks=qma
 from __future__ import annotations
 
 import io
+import types
 import os
 from datetime import datetime
 from xml.sax.saxutils import escape as _esc
@@ -80,9 +81,14 @@ def mfmt(ts, f="%b %Y") -> str:
 
 # ------------------------------------------------------------------ matplotlib charts
 CHART_W, CHART_H = 3.8, 1.6   # sized for the half-width cards on a portrait page
+# "wide" mode (more than 8 months): the parameter cards are full width, so charts are drawn wider and
+# every value label is shown. build_dashboard_pdf sets this for each PDF.
+_SIZE = {"w": CHART_W, "h": CHART_H, "wide": False}
 
 
-def _new(labels, w=CHART_W, h=CHART_H):
+def _new(labels, w=None, h=None):
+    w = _SIZE["w"] if w is None else w
+    h = _SIZE["h"] if h is None else h
     fig, ax = plt.subplots(figsize=(w, h), dpi=200)
     n = len(labels)
     for s in ("top", "right"):
@@ -91,7 +97,7 @@ def _new(labels, w=CHART_W, h=CHART_H):
         ax.spines[s].set_color("#999999")
     ax.tick_params(labelsize=6.5, length=2, colors="#444444")
     ax.set_xticks(range(n))
-    rot = n > 8
+    rot = n > (18 if (_SIZE["wide"] and w >= 6) else 8)      # narrow charts rotate their month labels sooner
     ax.set_xticklabels(labels, rotation=45 if rot else 0, ha="right" if rot else "center")
     ax.set_xlim(-0.6, n - 0.4)
     ax.grid(axis="y", color="#e6e6e6", lw=0.6)
@@ -119,7 +125,8 @@ def _img(buf, width):
     return Image(buf, width=width, height=width * ih / iw)
 
 
-def _vlabels(ax, xs, vals, nd=0, dy=0.0, size=5.8):
+def _vlabels(ax, xs, vals, nd=0, dy=0.0, size=None):
+    size = size or (6.4 if _SIZE["wide"] else 5.8)
     for x, v in zip(xs, vals):
         if not np.isnan(v):
             ax.text(x, v + dy, f"{v:,.{nd}f}", ha="center", va="bottom", fontsize=size, color="#222222")
@@ -132,7 +139,7 @@ def _grouped(ax, labels, series, nd=0):
         a = arr(vals)
         xs = np.arange(n) - 0.4 + w * (j + 0.5)
         ax.bar(xs, np.nan_to_num(a), w * 0.92, color=color, label=name)
-        if n <= 10 and k <= 2:
+        if (n <= 10 or _SIZE["wide"]) and k <= 3:
             _vlabels(ax, xs, a, nd)
     ax.margins(y=0.15)
 
@@ -149,17 +156,60 @@ def ch_score(labels, scores):
     return _png(fig)
 
 
-def ch_stack(labels, series):
+def ch_stack(labels, series, nd=0):
     fig, ax = _new(labels)
-    bottom = np.zeros(len(labels))
+    n = len(labels)
+    bottom = np.zeros(n)
+    total = sum(np.nan_to_num(arr(vals)) for _, _, vals in series)
+    floor = max(float(np.max(total)) if n else 0, 1e-9) * (0.07 if _SIZE["wide"] else 0.09)
     for name, color, vals in series:
         a = np.nan_to_num(arr(vals))
-        ax.bar(range(len(labels)), a, 0.6, bottom=bottom, color=color, label=name)
+        ax.bar(range(n), a, 0.6, bottom=bottom, color=color, label=name)
+        if n <= 10 or _SIZE["wide"]:                      # value inside each segment that is tall enough
+            tc = "#1a1a1a" if color in (LIGHT, GREY) else "white"
+            for x, v0, b0 in zip(range(n), a, bottom):
+                if v0 >= floor:
+                    ax.text(x, b0 + v0 / 2, f"{v0:,.{nd}f}", ha="center", va="center",
+                            fontsize=6.2 if _SIZE["wide"] else 5.6, color=tc)
         bottom += a
+    ax.margins(y=0.08)
     return _png(fig, ax)
 
 
+def _bars_line_split(labels, bars, line_name, line_vals, line_color):
+    """Wide mode: columns on top, the line in its own panel underneath, so no label sits on another."""
+    n = len(labels)
+    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(_SIZE["w"], _SIZE["h"] * 1.55), dpi=200, sharex=True,
+                                  gridspec_kw={"height_ratios": [3, 1.35], "hspace": 0.1})
+    for a_ in (ax, ax2):
+        for s in ("top", "right"):
+            a_.spines[s].set_visible(False)
+        for s in ("left", "bottom"):
+            a_.spines[s].set_color("#999999")
+        a_.tick_params(labelsize=6.5, length=2, colors="#444444")
+        a_.grid(axis="y", color="#e6e6e6", lw=0.6)
+        a_.set_axisbelow(True)
+    ax.set_xlim(-0.6, n - 0.4)
+    ax2.set_xticks(range(n))
+    ax2.set_xticklabels(labels, rotation=45 if n > 18 else 0, ha="right" if n > 18 else "center")
+    _grouped(ax, labels, bars)
+    xs = np.arange(n)
+    a = arr(line_vals)
+    ax2.plot(xs, a, color=line_color, marker="o", ms=3.5, lw=1.5, label=line_name)
+    _vlabels(ax2, xs, a, 0, dy=0)
+    ax2.set_ylim(bottom=0)
+    ax2.margins(y=0.4)
+    ax2.set_ylabel(line_name, fontsize=6, color="#444444")
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, fontsize=6, frameon=False, ncol=4, loc="lower left",
+              bbox_to_anchor=(0, 1.0), handlelength=1.2, columnspacing=1.2)
+    return _png(fig)
+
+
 def ch_bars_line(labels, bars, line_name, line_vals, line_color=INK):
+    if _SIZE["wide"]:
+        return _bars_line_split(labels, bars, line_name, line_vals, line_color)
     fig, ax = _new(labels)
     _grouped(ax, labels, bars)
     ax2 = ax.twinx()
@@ -177,9 +227,12 @@ def ch_bars_line(labels, bars, line_name, line_vals, line_color=INK):
     return _png(fig)
 
 
-def ch_grouped(labels, series, nd=0):
-    fig, ax = _new(labels)
+def ch_grouped(labels, series, nd=0, w=None, h=None):
+    fig, ax = _new(labels, w, h)
     _grouped(ax, labels, series, nd)
+    if nd == 0:                                    # counts: whole-number ticks only
+        from matplotlib.ticker import MaxNLocator
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
     return _png(fig, ax)
 
 
@@ -188,7 +241,7 @@ def ch_line(labels, vals, name, color=INK, nd=0):
     a = arr(vals)
     xs = np.arange(len(labels))
     ax.plot(xs, a, color=color, marker="o", ms=4, lw=1.6, label=name)
-    if len(labels) <= 12:
+    if len(labels) <= 12 or _SIZE["wide"]:
         _vlabels(ax, xs, a, nd, dy=0)
     ax.set_ylim(bottom=0)
     ax.margins(y=0.2)
@@ -268,9 +321,10 @@ def _styles():
 
 def month_table(labels, rows, width, nd=0):
     n = len(labels)
-    fs = 6.5 if n <= 7 else (5.8 if n <= 10 else 5.2)
+    roomy = width > 400 and n <= 18                       # full-width card: keep the table readable
+    fs = 6.5 if (n <= 7 or roomy) else (5.8 if n <= 10 else 5.2)
     first = 92 if width > 400 else 66
-    data = [[""] + [l.replace(" ", "\n") for l in labels]] if n > 8 else [[""] + list(labels)]
+    data = [[""] + [l.replace(" ", "\n") for l in labels]] if (n > 8 and not roomy) else [[""] + list(labels)]
     for name, vals in rows:
         data.append([name] + [fnum(x, nd) for x in vals])
     t = Table(data, colWidths=[first] + [(width - first) / n] * n, hAlign="LEFT")
@@ -289,10 +343,11 @@ def month_table(labels, rows, width, nd=0):
 
 def text_table(labels, name, texts, width):
     n = len(labels)
-    fs = 6.0 if n <= 7 else 5.0
+    roomy = width > 400 and n <= 18
+    fs = 6.0 if (n <= 7 or roomy) else 5.0
     first = 66
     cell = ParagraphStyle("cell", fontName=FONT, fontSize=fs, leading=fs + 1.5, alignment=2)
-    hl = [l.replace(" ", "\n") for l in labels] if n > 8 else list(labels)
+    hl = [l.replace(" ", "\n") for l in labels] if (n > 8 and not roomy) else list(labels)
     data = [[""] + hl, [name] + [Paragraph(esc(t), cell) for t in texts]]
     t = Table(data, colWidths=[first] + [(width - first) / n] * n, hAlign="LEFT")
     t.setStyle(TableStyle([
@@ -445,12 +500,146 @@ def ch_target(labels, vals):
     ax.set_ylim(0, top)
     ax.set_yticks([0, 25, 50, 75, 100])
     ax.set_yticklabels([f"{t}%" for t in (0, 25, 50, 75, 100)])
-    ax.text(-0.55, 101.5, "Target 100%", fontsize=5.5, ha="left", va="bottom", color=INK)
+    ax.annotate("Target\n100%", xy=(1.0, 100), xycoords=("axes fraction", "data"), xytext=(3, 0),
+                textcoords="offset points", fontsize=5.5, va="center", color=INK, annotation_clip=False)
     handles = [Patch(color=GREEN, label="Target met (100%+)"), Patch(color=LIGHT, label="Close (75-99%)"),
                Patch(color=INK, label="Below 75%"), Line2D([0], [0], color=INK, ls="--", lw=0.8, label="Monthly target")]
     ax.legend(handles=handles, fontsize=5.6, frameon=False, ncol=4, loc="lower left", bbox_to_anchor=(0, 1.0),
               handlelength=1.2, columnspacing=1.0)
     return _png(fig)
+
+
+def tasks_items(tasks, labels, inner_w):
+    """Flowables for the 'Corporate tasks' card. tasks = {'created','completed','pct'} lists (extras.task_series)."""
+    cr, co, pc = tasks["created"], tasks["completed"], tasks["pct"]
+    n = len(labels)
+    has = [cr[i] is not None or co[i] is not None for i in range(n)]
+    if not any(has):
+        return [Paragraph("No corporate task data for this BDM in the selected period.",
+                          ParagraphStyle("na3", fontName=FONT, fontSize=7, leading=9, textColor=hx("#555555")))]
+    tc = sum(x for x in cr if x is not None)
+    td = sum(x for x in co if x is not None)
+    overall = f"{td / tc * 100:.0f}%" if tc > 0 else "—"
+    latest = pc[-1]
+    prev = pc[-2] if n > 1 else None
+    sub = f"{latest - prev:+.0f} pts vs previous month" if latest is not None and prev is not None else ""
+
+    lb = ParagraphStyle("kl", fontName=BOLD, fontSize=5.6, leading=7, textColor=hx("#666666"))
+    bg = ParagraphStyle("kb", fontName=BOLD, fontSize=16, leading=19, textColor=hx(INK))
+    sm = ParagraphStyle("ks", fontName=FONT, fontSize=5.8, leading=7.2, textColor=hx("#666666"))
+    wl = ParagraphStyle("kwl", parent=lb, textColor=colors.white)
+    wb_ = ParagraphStyle("kwb", parent=bg, textColor=colors.white)
+    ws = ParagraphStyle("kws", parent=sm, textColor=colors.white)
+
+    def box(label, big, small, hl=False):
+        a_, b_, c_ = (wl, wb_, ws) if hl else (lb, bg, sm)
+        return [Paragraph(esc(label), a_), Paragraph(esc(big), b_), Paragraph(esc(small), c_)]
+
+    boxes = [[box(f"LATEST · {labels[-1].upper()}", "—" if latest is None else f"{latest:.0f}%", sub, True),
+              box("OVERALL COMPLETION", overall, f"{labels[0]} → {labels[-1]}")],
+             [box("TASKS CREATED", fnum(tc), "in the months shown"),
+              box("TASKS COMPLETED", fnum(td), "in the months shown")]]
+    sw = inner_w * 0.34
+    st_ = Table(boxes, colWidths=[sw / 2 - 2] * 2, hAlign="LEFT")
+    st_.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, hx(BORDER)), ("INNERGRID", (0, 0), (-1, -1), 0.4, hx(BORDER)),
+                             ("BACKGROUND", (0, 0), (0, 0), hx(DGREEN)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                             ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                             ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+    chart = ch_grouped(labels, [("Tasks created", LIGHT, cr), ("Tasks completed", GREEN, co)], w=4.7, h=1.9)
+    nest = Table([[_img(chart, inner_w * 0.62), st_]], colWidths=[inner_w * 0.64, inner_w * 0.36], hAlign="LEFT")
+    nest.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                              ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
+                              ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
+    return [nest, Spacer(1, 3),
+            month_table(labels, [("Created", cr), ("Completed", co), ("Completion %", pc)], inner_w)]
+
+
+def moves_items(moves, inner_w):
+    """Flowables for the 'Transfer & retention' card. moves = extras.moves_display(...) (plain strings)."""
+    tr, rt = moves["transfers"], moves["retentions"]
+    gap = 12
+    pw = (inner_w - gap) / 2
+    iw = pw - 20
+    ttl = ParagraphStyle("mvt", fontName=BOLD, fontSize=6.6, leading=8, textColor=hx(INK))
+    pill_on = ParagraphStyle("mvp", fontName=BOLD, fontSize=5.6, leading=7, textColor=colors.white, alignment=1)
+    pill_off = ParagraphStyle("mvq", parent=pill_on, textColor=hx("#5A635D"))
+    key = ParagraphStyle("mvk", fontName=BOLD, fontSize=5.6, leading=7, textColor=hx("#5A635D"))
+    small = ParagraphStyle("mvs", fontName=BOLD, fontSize=5.4, leading=7, textColor=hx("#5A635D"))
+    boxs = ParagraphStyle("mvb", fontName=BOLD, fontSize=8, leading=9.6, textColor=hx(INK))
+    boxw = ParagraphStyle("mvw", parent=boxs, textColor=colors.white)
+    lw = ParagraphStyle("mvl", fontName=BOLD, fontSize=5.4, leading=7, textColor=colors.white)
+    lk = ParagraphStyle("mvlk", parent=lw, textColor=hx("#5A635D"))
+    big = ParagraphStyle("mvd", fontName=BOLD, fontSize=10.5, leading=13, textColor=hx(INK))
+    bigw = ParagraphStyle("mvdw", parent=big, textColor=colors.white)
+    arrow = ParagraphStyle("mva", fontName=BOLD, fontSize=9, leading=11, textColor=hx("#5A635D"), alignment=1)
+    note = ParagraphStyle("mvn", fontName=FONT, fontSize=6.4, leading=8.2, textColor=hx("#555555"))
+    tight = [("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+             ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]
+
+    def head(title, on, yes, no):
+        pw_ = 62
+        t = Table([[Paragraph(title, ttl), Paragraph(yes if on else no, pill_on if on else pill_off)]],
+                  colWidths=[iw - pw_, pw_])
+        t.setStyle(TableStyle(tight + [("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (1, 0), (1, 0), 2),
+                                       ("BOTTOMPADDING", (1, 0), (1, 0), 2),
+                                       ("BACKGROUND", (1, 0), (1, 0), hx(GREEN) if on else hx("#DFE7E1"))]))
+        return t
+
+    left = [head("TRANSFERRED", bool(tr), "TRANSFERRED", "NOT TRANSFERRED"), Spacer(1, 6)]
+    if not tr:
+        left.append(Paragraph("No transfer on record for this BDM.", note))
+    for i, r in enumerate(tr):
+        if i:
+            left.append(Spacer(1, 6))
+        if r["date"]:
+            left += [Paragraph("REPORTED " + esc(r["date"].upper()), small), Spacer(1, 3)]
+        kw, aw = 38, 12
+        bw = (iw - kw - aw) / 2
+        rows = [[Paragraph("", key), Paragraph("FROM", small), "", Paragraph("TO", small)]]
+        for lab, a, b in (("PROFILE", r["profile_from"], r["profile_to"]), ("LOCATION", r["loc_from"], r["loc_to"])):
+            rows.append([Paragraph(lab, key), Paragraph(esc(a or "—"), boxs), Paragraph("→", arrow),
+                         Paragraph(esc(b or "—"), boxw)])
+        t = Table(rows, colWidths=[kw, bw, aw, bw])
+        sty = [("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+               ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+               ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)]
+        for ri in (1, 2):
+            sty += [("BOX", (1, ri), (1, ri), 0.5, hx("#CFD8D0")), ("BACKGROUND", (3, ri), (3, ri), hx(DGREEN)),
+                    ("LEFTPADDING", (1, ri), (1, ri), 5), ("LEFTPADDING", (3, ri), (3, ri), 5),
+                    ("TOPPADDING", (1, ri), (3, ri), 4), ("BOTTOMPADDING", (1, ri), (3, ri), 4)]
+        t.setStyle(TableStyle(sty))
+        left.append(t)
+
+    right = [head("RETAINED", bool(rt), "RETAINED", "NOT RESIGNED"), Spacer(1, 6)]
+    if not rt:
+        right.append(Paragraph("BDM Not Resigned", note))
+    for i, r in enumerate(rt):
+        if i:
+            right.append(Spacer(1, 6))
+        aw = 12
+        bw = (iw - aw) / 2
+        t = Table([[[Paragraph("DATE OF RESIGNATION", lk), Spacer(1, 2), Paragraph(esc(r["resigned"]), big)],
+                    Paragraph("→", arrow),
+                    [Paragraph("RETENTION DATE", lw), Spacer(1, 2), Paragraph(esc(r["retained"]), bigw)]]],
+                  colWidths=[bw, aw, bw])
+        t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("BOX", (0, 0), (0, 0), 0.5, hx("#CFD8D0")),
+                               ("BACKGROUND", (2, 0), (2, 0), hx(DGREEN)), ("LEFTPADDING", (0, 0), (0, 0), 6),
+                               ("LEFTPADDING", (2, 0), (2, 0), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                               ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+        right.append(t)
+        if r.get("days") is not None:
+            right += [Spacer(1, 3), Paragraph(f"Retained {r['days']} day{'s' if r['days'] != 1 else ''} after the resignation date.", note)]
+
+    def panel(items):
+        t = Table([[items]], colWidths=[pw])
+        t.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.5, hx(BORDER)), ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                               ("RIGHTPADDING", (0, 0), (-1, -1), 10), ("TOPPADDING", (0, 0), (-1, -1), 8),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 8), ("VALIGN", (0, 0), (-1, -1), "TOP")]))
+        return t
+
+    outer = Table([[panel(left), "", panel(right)]], colWidths=[pw, gap, pw], hAlign="LEFT")
+    outer.setStyle(TableStyle(tight + [("VALIGN", (0, 0), (-1, -1), "TOP")]))
+    return [outer]
 
 
 def target_items(target, v, labels, inner_w):
@@ -502,9 +691,44 @@ def target_items(target, v, labels, inner_w):
     return out
 
 
+def _paginate(flowables, FW, FH):
+    """Split a long run of flowables into pages by measured height (headings stay with what follows)."""
+    cap = FH * 1.03
+
+    def hgt(f):
+        try:
+            return f.wrap(FW, FH * 20)[1]
+        except Exception:  # noqa: BLE001
+            return 0
+
+    atoms, cur = [], []
+    for f in flowables:
+        cur.append(f)
+        head = getattr(getattr(f, "style", None), "name", "") in ("sec", "sech")
+        if not head and not isinstance(f, Spacer):
+            atoms.append(cur)
+            cur = []
+    if cur:
+        atoms.append(cur)
+    pages, page, used = [], [], 0.0
+    for a in atoms:
+        h = sum(hgt(f) for f in a)
+        if page and used + h > cap:
+            pages.append(page)
+            page, used = [], 0.0
+        if not page:
+            while a and isinstance(a[0], Spacer):
+                a = a[1:]
+        page += a
+        used += h
+    if page:
+        pages.append(page)
+    return pages
+
+
 # ------------------------------------------------------------------ main entry
 def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto="",
-                        awards=None, target=None) -> bytes:
+                        awards=None, target=None, tasks=None, moves=None) -> bytes:
     """Return the PDF (bytes) for the BDM view `v`.
 
     awards: extras.awards_for(...) -> [(category title, [month chips])]; target: extras.target_series(...) -> [% per month].
@@ -521,6 +745,8 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
     IN = lambda w: w - 12                 # inner width of a card  # noqa: E731
 
     n = len(v.months)
+    wide = n > 8                      # many months: full-width parameter cards, every value labelled
+    _SIZE.update(w=7.2 if wide else CHART_W, h=1.75 if wide else CHART_H, wide=wide)
     labels = list(v.labels)
     last = n - 1
     LR = v.latest_row
@@ -634,19 +860,34 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
                               ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 8)]))
     story += [prof]
 
-    extra = awards is not None or target is not None
+    big = tasks is not None or moves is not None   # many extra sections -> the 01 section starts page 2
+    extra = awards is not None or target is not None or big
     if awards is not None:
         story += [P("BDM OF THE MONTH ACHIEVEMENTS", "sec"), Spacer(1, 2)]
         aw = awards_block(awards, FW, GAP)
         story += aw if isinstance(aw, list) else [aw, Spacer(1, GAP)]
+    if tasks is not None:
+        story += [Spacer(1, 2), P("CORPORATE TASKS", "sec"), Spacer(1, 2),
+                  cards_row([card("Corporate tasks", "TASKS CREATED VS COMPLETED · EACH MONTH ON ITS OWN",
+                                  tasks_items(tasks, labels, IN(FW)))], [FW])]
     if target is not None:
         story += [Spacer(1, 2), P("TARGET ACHIEVEMENT BY MONTH", "sec"), Spacer(1, 2),
                   cards_row([card("Target achievement by month", "% OF MONTHLY TARGET · EACH MONTH ON ITS OWN",
                                   target_items(target, v, labels, IN(FW)))], [FW])]
 
+    mv_story = []
+    if moves is not None:
+        mv_story = [Spacer(1, 2), P("TRANSFER & RETENTION", "sec"), Spacer(1, 2),
+                    cards_row([card("Transfer & retention", "PROFILE · LOCATION · RESIGNATION",
+                                    moves_items(moves, IN(FW)))], [FW]), Spacer(1, GAP)]
+        if tasks is None:          # room on page 1: the card sits under the target chart
+            story += mv_story
+
     # ---------------------------------------------------------------- 01 at a glance
-    story += [P("01 · SELECTED PERIOD AT A GLANCE", "sec"),
-              P(f"{esc(mfmt(v.months[0], '%b'))} → {esc(last_lbl)}: overall score, sales and customer portfolio", "sech")]
+    first_lbl = mfmt(v.months[0], "%b %Y" if v.months[0].year != v.months[-1].year else "%b")
+    sec01 = P("01 · SELECTED PERIOD AT A GLANCE", "sec")
+    story += [sec01,
+              P(f"{esc(first_lbl)} → {esc(last_lbl)}: overall score, sales and customer portfolio", "sech")]
 
     WA, WB = FW, FW
 
@@ -669,12 +910,22 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
     cardB = card("Sales performance", "LEADS → OPPS → WON", [
         _img(ch_funnel([("Leads created", tl, DGREEN), ("Opportunities", to_, MID), ("Closed won", tw, LIGHT)]),
              IN(WB) * 0.7),
-        P(f"Total for {esc(mfmt(v.months[0], '%b'))} – {esc(last_lbl)}"), Spacer(1, 3),
+        P(f"Total for {esc(first_lbl)} – {esc(last_lbl)}"), Spacer(1, 3),
         month_table(labels, [("Leads created", leads), ("Opportunities", opps), ("Closed won", won),
                              ("Leads pending > 1 mo", col("leads_pending")), ("Gross sales (₹ L)", col("gross"))],
                     IN(WB)),
     ])
-    if extra:   # extra sections push the rest of page 1 onto page 2
+    if wide:    # pages are split automatically (by measured height) at the end
+        if mv_story and tasks is not None:
+            story[story.index(sec01):story.index(sec01)] = mv_story
+        story += [cards_row([cardA], [WA]), Spacer(1, GAP), cards_row([cardB], [WB])]
+    elif big:     # profile + extras fill page 1; the 01 section starts page 2
+        _i = story.index(sec01)
+        story.insert(_i, PB)
+        if mv_story and tasks is not None:     # tasks fill page 1, so transfer & retention opens page 2
+            story[_i + 1:_i + 1] = mv_story
+        story += [cards_row([cardA], [WA]), Spacer(1, GAP), cards_row([cardB], [WB])]
+    elif extra:  # extra sections push the rest of page 1 onto page 2
         story += [cards_row([cardA], [WA]), PB, cards_row([cardB], [WB])]
     else:
         story += [cards_row([cardA], [WA]), Spacer(1, GAP), cards_row([cardB], [WB])]
@@ -698,10 +949,18 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
         _img(ch_stack(labels, [("Customers met", GREEN, sv), ("Customers not met", LIGHT, sn)]), IN(W2))])
     wb_c = card("Waybills from mapped customers", "", [
         _img(ch_line(labels, wbs, "Total waybills", INK, 0), IN(W2))])
-    story += [Spacer(1, GAP), cards_row([port, sales_c, wb_c], [W1, W2, W2])]
+    if wide:   # charts need room for every month: portfolio + sales chart, then waybills full width
+        W2w = FW - W1 - GAP
+        sales_c = card("Sales from mapped customers (₹ lacs)", "", [
+            _img(ch_stack(labels, [("Customers met", GREEN, sv), ("Customers not met", LIGHT, sn)], nd=1), IN(W2w))])
+        wb_c = card("Waybills from mapped customers", "", [
+            _img(ch_line(labels, wbs, "Total waybills", INK, 0), IN(FW))])
+        story += [Spacer(1, GAP), cards_row([port, sales_c], [W1, W2w]), Spacer(1, GAP), cards_row([wb_c], [FW])]
+    else:
+        story += [Spacer(1, GAP), cards_row([port, sales_c, wb_c], [W1, W2, W2])]
 
     # ---------------------------------------------------------------- 02 parameters
-    story += ([] if extra else [PB]) + [P("02 · THE REVIEW PARAMETERS, MONTH BY MONTH", "sec"),
+    story += ([] if (wide or (extra and not big)) else [PB]) + [P("02 · THE REVIEW PARAMETERS, MONTH BY MONTH", "sec"),
               P("Every number for each month in view", "sech")]
 
     ontime, half, absent = col("ontime"), col("half"), col("absent")
@@ -710,9 +969,12 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
     pend, subm = col("pending"), col("submission")
     esc_, appt, pick_ = col("esc"), col("appt"), col("pickup")
     bm, bv = col("branches_mapped"), col("branch_visits")
-    wi = IN(HALF)
+    wi = IN(FW) if wide else IN(HALF)
 
     def pair(left_card, right_card):
+        if wide:       # one card per row, so a chart gets the whole page width
+            story.extend([cards_row([left_card], [FW]), Spacer(1, GAP), cards_row([right_card], [FW]), Spacer(1, GAP)])
+            return
         story.append(cards_row([left_card, right_card], [HALF, HALF]))
         story.append(Spacer(1, GAP))
 
@@ -741,7 +1003,7 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
              Spacer(1, 2), summary([("pending", pend), ("submission tasks", subm)])],
               flagged("task")))
 
-    if extra:
+    if extra and not big and not wide:
         story.append(PB)
     pair(card("Waybill Escalations", "TREND LINE", [
         _img(ch_line(labels, esc_, "Escalations", INK, 0), wi),
@@ -754,7 +1016,7 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
              Spacer(1, 2), summary([("branch visits", bv), ("mapped", bm)])],
               flagged("branch")))
 
-    if not extra:
+    if (big or not extra) and not wide:
         story.append(PB)
     pair(card("Appointment Delivery", "TREND LINE", [
         _img(ch_line(labels, appt, "Appointment deliveries", INK, 0), wi),
@@ -811,7 +1073,10 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
         else:
             cur.append(f)
     chunks.append(cur)
-    chunks = chunks[:4]
+    if wide:
+        chunks = [pg for ch in chunks for pg in _paginate(ch, FW, FH)]
+    else:
+        chunks = chunks[:4]
     story = []
     for k, ch in enumerate(chunks):
         if k:
