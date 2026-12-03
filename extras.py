@@ -65,6 +65,33 @@ EXTRA_CSS = f"""
 .mv-dbox .l{{font-size:9.5px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;opacity:.85}}
 .mv-dbox .b{{font-family:Georgia,'Source Serif Pro',serif;font-size:20px;font-weight:700;margin-top:4px}}
 .mv-sub{{font-size:11px;color:#5A635D;margin-top:6px}}
+.tl-wrap{{overflow-x:auto;padding-bottom:2px}}
+.tl{{display:grid;margin-top:2px}}
+.tl-n{{position:relative;text-align:center;padding:0 8px}}
+.tl-n:before{{content:"";position:absolute;top:20px;left:0;right:0;height:2px;background:#C9D6CC}}
+.tl-n.first:before{{left:50%}}
+.tl-n.last:before{{right:50%}}
+.tl-n.first.last:before{{display:none}}
+.tl-dot{{position:relative;z-index:1;width:14px;height:14px;border-radius:50%;margin:14px auto 8px}}
+.tl-d{{font-family:Georgia,'Source Serif Pro',serif;font-size:15px;font-weight:700}}
+.tl-d.red{{color:#B3261E}}
+.tl-p{{margin:5px 0 4px}}
+.tl-s{{font-size:11.5px;color:#5A635D;line-height:1.4}}
+.tl-s b{{font-weight:600;color:#141414}}
+.mv-pill.red{{background:#B3261E}}
+.mv-pill.dg{{background:{DGREEN}}}
+.tl-empty{{font-size:12px;color:#5A635D;padding:6px 0 2px}}
+.aw-row{{display:flex;flex-wrap:wrap;gap:10px 8px;margin-top:6px}}
+.aw-b{{display:flex;flex-direction:column;align-items:center;text-align:center;width:92px}}
+.aw-oct,.aw-oct i{{display:flex;align-items:center;justify-content:center;clip-path:polygon(30% 0,70% 0,100% 30%,100% 70%,70% 100%,30% 100%,0 70%,0 30%)}}
+.aw-oct{{width:48px;height:48px;background:{DGREEN}}}
+.aw-oct i{{width:41px;height:41px;background:{GREEN}}}
+.aw-oct svg{{width:21px;height:21px;stroke:#fff;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}}
+.aw-bt{{font-size:9px;font-weight:700;letter-spacing:.04em;line-height:1.25;margin-top:4px;text-transform:uppercase}}
+.aw-bm{{display:flex;flex-wrap:wrap;justify-content:center;gap:3px;margin-top:4px}}
+.aw-bm span{{background:{DGREEN};color:#fff;border-radius:10px;padding:0 7px;font-size:10px;font-weight:700;line-height:16px}}
+.ta-stats.c4{{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.ta-stats.c4 .b{{font-size:22px}}
 </style>
 """
 
@@ -295,6 +322,55 @@ def sig(df: pd.DataFrame | None) -> str:
     return hashlib.md5(df.astype(str).to_csv(index=False).encode()).hexdigest()
 
 
+def data_month_values(raw: pd.DataFrame | None, *needles: str) -> dict | None:
+    """One numeric column of the main Data file as {(emp id, month): value}. The month is each row's own
+    Data Month, so a value always belongs to the month it was entered for. If a BDM-month appears twice the last
+    non-blank value is used. None when the Data file has no such column (the caller then uses its old source)."""
+    if raw is None or not len(raw):
+        return None
+    c_val = _ncol(raw, *needles, required=False)
+    c_id = _ncol(raw, "ad id", "emp id", "e code", "emp code", required=False)
+    c_mo = _ncol(raw, "data month", "month", required=False)
+    if c_val is None or c_id is None or c_mo is None:
+        return None
+    parsed = {m: parse_month(m) for m in raw[c_mo].dropna().unique()}          # each distinct month text once
+    df = pd.DataFrame({
+        "id": raw[c_id].map(lambda x: "" if pd.isna(x) else _id(x)),
+        "p": raw[c_mo].map(lambda x: None if (not isinstance(x, str) and pd.isna(x)) else parsed.get(x)),
+        "v": pd.to_numeric(raw[c_val], errors="coerce"),
+    })
+    df = df[(df["id"] != "") & (df["id"].str.lower() != "nan")].dropna(subset=["p", "v"])
+    return {(i, p): float(x) for (i, p), x in df.groupby(["id", "p"])["v"].last().items()}
+
+
+def series_for(vals: dict | None, emp_id, months) -> list | None:
+    """data_month_values() for one BDM: one number per month in view, None where the Data file has none."""
+    if vals is None:
+        return None
+    eid = _id(emp_id)
+    return [vals.get((eid, pd.Timestamp(m).to_period("M"))) for m in months]
+
+
+def map_sig(vals: dict | None) -> str:
+    """Content fingerprint of a data_month_values() result (cache key for the PDFs)."""
+    if vals is None:
+        return "none"
+    import hashlib
+    return hashlib.md5(repr(sorted(vals.items(), key=str)).encode()).hexdigest()
+
+
+def badges_html(awards_list) -> str:
+    """Octagon badges (title + month chips) for the profile card. awards_list = awards_for(...)."""
+    if not awards_list:
+        return ""
+    out = ""
+    for title, chips in awards_list:
+        ch = "".join(f"<span>{_html.escape(c)}</span>" for c in chips)
+        out += (f'<div class="aw-b"><div class="aw-oct"><i>{_icon(title)}</i></div>'
+                f'<div class="aw-bt">{_html.escape(_title(title))}</div><div class="aw-bm">{ch}</div></div>')
+    return f'<div class="aw-row">{out}</div>'
+
+
 def render_awards(awards: pd.DataFrame | None, emp_id, months) -> None:
     """Cards: one per category the BDM has won in the months shown; chips = the months."""
     items = awards_for(awards, emp_id, months)
@@ -320,23 +396,26 @@ def _bar_color(p):
     return GREEN if p >= 100 else (LIGHT if p >= 75 else INK)
 
 
-def render_target(ach: pd.DataFrame | None, emp_id, months, labels, show_fig) -> None:
+def render_target(ach: pd.DataFrame | None, emp_id, months, labels, show_fig, compact: bool = False) -> None:
     vals = target_series(ach, emp_id, months)
     if vals is None:
         return
+    rng = U.span(vals)                                  # chart runs from its first month with a value to its last
+    if rng is not None:
+        vals, labels, months = U.cut(rng, vals, labels, months)
     got = [(i, x) for i, x in enumerate(vals) if x is not None]
 
     with st.container(border=True):
-        hc1, hc2 = st.columns([1.2, 1])
+        hc1, hc2 = (st.container(), st.container()) if compact else st.columns([1.2, 1])
         hc1.markdown('<div class="ct" style="font-size:22px">Target achievement by month</div>',
                      unsafe_allow_html=True)
-        hc2.markdown('<div style="text-align:right;font-size:11px;letter-spacing:.08em;margin-top:10px">'
+        hc2.markdown(f'<div style="text-align:{"left" if compact else "right"};font-size:11px;letter-spacing:.08em;margin-top:{"0" if compact else "10px"}">'
                      '% OF MONTHLY TARGET · EACH MONTH ON ITS OWN</div>', unsafe_allow_html=True)
         if not got:
             st.caption("No achievement data for this BDM in the selected period.")
             return
 
-        a, b = st.columns([1.75, 1])
+        a, b = (st.container(), st.container()) if compact else st.columns([1.75, 1])
         with a:
             st.markdown(
                 '<div class="ta-legend">'
@@ -354,7 +433,7 @@ def render_target(ach: pd.DataFrame | None, emp_id, months, labels, show_fig) ->
             fig.add_annotation(xref="paper", x=1.0, xanchor="left", y=100, yanchor="middle", showarrow=False,
                                text="<b>Target</b><br>100%", font=dict(size=11, color=INK))
             fig.update_layout(
-                height=310, margin=dict(l=10, r=70, t=20, b=10), showlegend=False,
+                height=250 if compact else 310, margin=dict(l=10, r=70, t=20, b=10), showlegend=False,
                 paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", bargap=0.3,
                 yaxis=dict(range=[0, top], tickvals=[0, 25, 50, 75, 100], ticksuffix="%",
                            gridcolor="rgba(0,0,0,.08)", zeroline=False),
@@ -373,7 +452,7 @@ def render_target(ach: pd.DataFrame | None, emp_id, months, labels, show_fig) ->
             avg = sum(x for _, x in got) / len(got)
             on_t = sum(1 for _, x in got if x >= 100)
             st.markdown(
-                '<div class="ta-stats">'
+                f'<div class="ta-stats{" c4" if compact else ""}">'
                 f'<div class="ta-stat hl"><div class="l">LATEST · {labels[-1].upper()}</div>'
                 f'<div class="b">{"—" if latest is None else f"{latest:.0f}%"}</div><div class="s">{sub}</div></div>'
                 f'<div class="ta-stat"><div class="l">BEST MONTH</div><div class="b">{best_v:.0f}%</div>'
@@ -386,23 +465,26 @@ def render_target(ach: pd.DataFrame | None, emp_id, months, labels, show_fig) ->
 
 
 # --------------------------------------------------------------------------- corporate tasks
-def render_tasks(tasks: pd.DataFrame | None, emp_id, months, labels, show_fig) -> None:
+def render_tasks(tasks: pd.DataFrame | None, emp_id, months, labels, show_fig, compact: bool = False) -> None:
     ser = task_series(tasks, emp_id, months)
     if ser is None:
         return
     cr, co, pc = ser["created"], ser["completed"], ser["pct"]
+    rng = U.span(cr, co)                                # chart runs from its first month with a value to its last
+    if rng is not None:
+        cr, co, pc, labels = U.cut(rng, cr, co, pc, labels)
     has = [cr[i] is not None or co[i] is not None for i in range(len(labels))]
 
     with st.container(border=True):
-        hc1, hc2 = st.columns([1.2, 1])
+        hc1, hc2 = (st.container(), st.container()) if compact else st.columns([1.2, 1])
         hc1.markdown('<div class="ct" style="font-size:22px">Corporate tasks</div>', unsafe_allow_html=True)
-        hc2.markdown('<div style="text-align:right;font-size:11px;letter-spacing:.08em;margin-top:10px">'
+        hc2.markdown(f'<div style="text-align:{"left" if compact else "right"};font-size:11px;letter-spacing:.08em;margin-top:{"0" if compact else "10px"}">'
                      'TASKS CREATED VS COMPLETED · EACH MONTH ON ITS OWN</div>', unsafe_allow_html=True)
         if not any(has):
             st.caption("No corporate task data for this BDM in the selected period.")
             return
 
-        a, b = st.columns([1.75, 1])
+        a, b = (st.container(), st.container()) if compact else st.columns([1.75, 1])
         with a:
             st.markdown(
                 '<div class="ta-legend">'
@@ -417,7 +499,7 @@ def render_tasks(tasks: pd.DataFrame | None, emp_id, months, labels, show_fig) -
                         textfont=dict(size=12, color=INK), cliponaxis=False)
             top = max([x for x in cr + co if x is not None] + [1]) * 1.2
             fig.update_layout(
-                height=250, margin=dict(l=10, r=10, t=20, b=10), showlegend=False, barmode="group",
+                height=210 if compact else 250, margin=dict(l=10, r=10, t=20, b=10), showlegend=False, barmode="group",
                 paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", bargap=0.3, bargroupgap=0.05,
                 yaxis=dict(range=[0, top], gridcolor="rgba(0,0,0,.08)", zeroline=False,
                            dtick=1 if top <= 10 else None, tickformat="d"),
@@ -436,7 +518,7 @@ def render_tasks(tasks: pd.DataFrame | None, emp_id, months, labels, show_fig) -
             prev = pc[-2] if len(pc) > 1 else None
             sub = f"{latest - prev:+.0f} pts vs previous month" if latest is not None and prev is not None else ""
             st.markdown(
-                '<div class="ta-stats">'
+                f'<div class="ta-stats{" c4" if compact else ""}">'
                 f'<div class="ta-stat hl"><div class="l">LATEST · {labels[-1].upper()}</div>'
                 f'<div class="b">{"—" if latest is None else f"{latest:.0f}%"}</div><div class="s">{sub}</div></div>'
                 f'<div class="ta-stat"><div class="l">OVERALL COMPLETION</div><div class="b">{overall}</div>'
@@ -568,14 +650,38 @@ def moves_sig(moves: dict | None) -> str:
                         + moves["retentions"].astype(str).to_csv(index=False)).encode()).hexdigest()
 
 
-def moves_display(moves: dict | None, emp_id) -> dict | None:
-    """moves_for() turned into plain strings, for the PDF."""
+def moves_events(moves: dict | None, emp_id) -> dict | None:
+    """All of one BDM's events in date order, as plain data used by both the tracker and the PDF.
+    kind: 'resign' | 'retain' | 'transfer';  lines: short detail lines under the date."""
     d = moves_for(moves, emp_id)
     if d is None:
         return None
-    return {"transfers": [{**r, "date": "" if r["date"] is None else fmt_date(r["date"])} for r in d["transfers"]],
-            "retentions": [{"resigned": fmt_date(r["resigned"]), "retained": fmt_date(r["retained"]),
-                            "days": retention_days(r)} for r in d["retentions"]]}
+    ev = []
+    for r in d["transfers"]:
+        lines = []
+        if r["profile_from"] or r["profile_to"]:
+            lines.append(("Profile", r["profile_from"] or "—", r["profile_to"] or "—"))
+        if r["loc_from"] or r["loc_to"]:
+            lines.append(("Location", r["loc_from"] or "—", r["loc_to"] or "—"))
+        ev.append({"kind": "transfer", "when": r["date"], "lines": lines, "note": ""})
+    for r in d["retentions"]:
+        days = retention_days(r)
+        ev.append({"kind": "resign", "when": r["resigned"], "lines": [], "note": "Resignation given"})
+        ev.append({"kind": "retain", "when": r["retained"], "lines": [],
+                   "note": "Resignation revoked" if days is None else
+                           f"{days} day{'s' if days != 1 else ''} after the resignation"})
+    order = {"resign": 0, "retain": 1, "transfer": 2}
+    ev.sort(key=lambda e: (e["when"] if isinstance(e["when"], pd.Timestamp) else pd.Timestamp.max, order[e["kind"]]))
+    return {"events": ev, "transferred": bool(d["transfers"]), "resigned": bool(d["retentions"])}
+
+
+def moves_display(moves: dict | None, emp_id) -> dict | None:
+    """moves_events() with the dates turned into text, for the PDF (which does not import this module's UI code)."""
+    d = moves_events(moves, emp_id)
+    if d is None:
+        return None
+    return {"transferred": d["transferred"], "resigned": d["resigned"],
+            "events": [{**e, "when": fmt_date(e["when"]) if e["when"] is not None else ""} for e in d["events"]]}
 
 
 def retention_days(r):
@@ -584,43 +690,42 @@ def retention_days(r):
 
 
 def render_moves(moves: dict | None, emp_id) -> None:
-    data = moves_for(moves, emp_id)
+    """Transfer & retention as a timeline: every event in date order, resignation in red, retention in green."""
+    data = moves_events(moves, emp_id)
     if data is None:
         return
     e = _html.escape
-    tr, rt = data["transfers"], data["retentions"]
+    col = {"resign": "#B3261E", "retain": GREEN, "transfer": DGREEN}
+    name = {"resign": "RESIGNED", "retain": "RETAINED", "transfer": "TRANSFERRED"}
 
-    def pill(on, yes, no):
-        return f'<span class="mv-pill{"" if on else " off"}">{yes if on else no}</span>'
+    def pill(text, cls=""):
+        return f'<span class="mv-pill {cls}">{text}</span>'
 
-    left = f'<div class="mv-h"><span class="mv-t">Transferred</span>{pill(bool(tr), "TRANSFERRED", "NOT TRANSFERRED")}</div>'
-    if not tr:
-        left += '<div class="mv-empty">No transfer on record for this BDM.</div>'
-    for i, r in enumerate(tr):
-        d = "" if r["date"] is None else f'<div class="mv-date">REPORTED {e(fmt_date(r["date"]).upper())}</div>'
-        left += (f'<div class="mv-rec{" first" if i == 0 else ""}">{d}'
-                 '<div class="mv-hd"><span></span><span>FROM</span><span></span><span>TO</span></div>'
-                 f'<div class="mv-row"><span class="mv-k">PROFILE</span><div class="mv-box">{e(r["profile_from"] or "—")}</div>'
-                 f'<span class="mv-arr">→</span><div class="mv-box to">{e(r["profile_to"] or "—")}</div></div>'
-                 f'<div class="mv-row"><span class="mv-k">LOCATION</span><div class="mv-box">{e(r["loc_from"] or "—")}</div>'
-                 f'<span class="mv-arr">→</span><div class="mv-box to">{e(r["loc_to"] or "—")}</div></div></div>')
+    status = (pill("TRANSFERRED") if data["transferred"] else pill("NOT TRANSFERRED", "off")) + " "
+    if data["resigned"]:
+        status += pill("RESIGNED", "red") + " " + pill("RETAINED")
+    else:
+        status += pill("NOT RESIGNED", "off")
 
-    right = f'<div class="mv-h"><span class="mv-t">Retained</span>{pill(bool(rt), "RETAINED", "NOT RESIGNED")}</div>'
-    if not rt:
-        right += '<div class="mv-empty">BDM Not Resigned</div>'
-    for i, r in enumerate(rt):
-        days = retention_days(r)
-        sub = "" if days is None else f'<div class="mv-sub">Retained {days} day{"s" if days != 1 else ""} after the resignation date.</div>'
-        right += (f'<div class="mv-rec{" first" if i == 0 else ""}"><div class="mv-dates">'
-                  f'<div class="mv-dbox"><div class="l">Date of resignation</div><div class="b">{e(fmt_date(r["resigned"]))}</div></div>'
-                  f'<span class="mv-arr">→</span>'
-                  f'<div class="mv-dbox hl"><div class="l">Retention date</div><div class="b">{e(fmt_date(r["retained"]))}</div></div>'
-                  f'</div>{sub}</div>')
+    ev = data["events"]
+    if not ev:
+        body = '<div class="tl-empty">No transfer or resignation on record for this BDM.</div>'
+    else:
+        nodes = ""
+        for i, x in enumerate(ev):
+            k = x["kind"]
+            cls = "tl-n" + (" first" if i == 0 else "") + (" last" if i == len(ev) - 1 else "")
+            lines = "".join(f'<div><b>{e(a)}</b> {e(f)} → {e(t)}</div>' for a, f, t in x["lines"])
+            note = f'<div>{e(x["note"])}</div>' if x["note"] else ""
+            nodes += (f'<div class="{cls}"><div class="tl-dot" style="background:{col[k]}"></div>'
+                      f'<div class="tl-d{" red" if k == "resign" else ""}">{e(fmt_date(x["when"]) if x["when"] is not None else "Date not given")}</div>'
+                      f'<div class="tl-p"><span class="mv-pill {"red" if k == "resign" else ("dg" if k == "transfer" else "")}">{name[k]}</span></div>'
+                      f'<div class="tl-s">{note}{lines}</div></div>')
+        body = (f'<div class="tl-wrap"><div class="tl" style="grid-template-columns:repeat({len(ev)},minmax(150px,1fr))">'
+                f'{nodes}</div></div>')
 
     with st.container(border=True):
         hc1, hc2 = st.columns([1.2, 1])
         hc1.markdown('<div class="ct" style="font-size:22px">Transfer &amp; retention</div>', unsafe_allow_html=True)
-        hc2.markdown('<div style="text-align:right;font-size:11px;letter-spacing:.08em;margin-top:10px">'
-                     'PROFILE · LOCATION · RESIGNATION</div>', unsafe_allow_html=True)
-        st.markdown(f'<div class="mv-grid"><div class="mv-pan">{left}</div><div class="mv-pan">{right}</div></div>',
-                    unsafe_allow_html=True)
+        hc2.markdown(f'<div style="text-align:right;margin-top:6px">{status}</div>', unsafe_allow_html=True)
+        st.markdown(body, unsafe_allow_html=True)

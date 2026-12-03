@@ -70,7 +70,9 @@ def read_cached(name: str, content: bytes, kind: str) -> pd.DataFrame:
     return L.read_table(MemFile(name, content), kind)
 
 
+@st.cache_data(show_spinner=False, max_entries=12)
 def to_excel(sheets: dict) -> bytes:
+    """Cache workbook bytes; avoid rebuilding identical Excel downloads on every rerun."""
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         for n, df in sheets.items():
@@ -113,9 +115,37 @@ def reset_rules():
         st.session_state[f"s_{k}"] = float(d[k])
 
 
-@st.cache_data(show_spinner="Scoring every BDM-month ...")
+@st.cache_data(show_spinner=False, max_entries=4)
+def prepare_data_cached(raw_data):
+    return S.prepare_data(raw_data)
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def prepare_undelivered_cached(frame):
+    return S.prepare_undelivered(frame)
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def prepare_quest_cached(frame, latest_month):
+    return S.prepare_quest(frame, latest_month)
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def prepare_branches_cached(frame):
+    return S.prepare_branches(L.branches_from_raw(frame))
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def prepare_reviews_cached(frame):
+    return S.prepare_reviews(frame)
+
+@st.cache_data(show_spinner="Scoring every BDM-month ...", max_entries=4)
 def score_all(data, und, quest, branches, rules):
     return S.compute_monthly(data, und, quest, branches, rules)
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def all_bdm_table_cached(monthly):
+    return S.all_bdm_table(monthly)
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def listed_bdms_cached(monthly):
+    return S.listed_bdms(monthly)
 
 
 # ----------------------------------------------------------------- sidebar: uploads
@@ -154,7 +184,9 @@ if not data_files:
     with st.expander("What each file needs", expanded=True):
         st.markdown(
             "- **Data** – one row per BDM per month (the monthly activity export). Needs `AD ID`, `Full Name`, "
-            "`Designation`, `Data Month` (e.g. `Oct'26`), attendance, activity, customer, sales and waybill columns.\n"
+            "`Designation`, `Data Month` (e.g. `Oct'26`), attendance, activity, customer, sales and waybill columns. "
+            "Add `Present` (days present) and `Branch Mapped` (branches mapped that month) as columns too: each value "
+            "belongs to that row's `Data Month`.\n"
             "- **Undelivered** – `Data Month`, `Emp ID`, `Full`, `Part`, `Grand Total`. If your file has no month "
             "column you will be asked which month it is.\n"
             "- **Branch Mapping** – either the pivot (`User ID`, `Branches mapped`) or the raw sheet with one row "
@@ -166,7 +198,7 @@ if not data_files:
 # ----------------------------------------------------------------- load + prepare
 try:
     raw_data = pd.concat([read_cached(f.name, f.getvalue(), "data") for f in data_files], ignore_index=True)
-    data, warns = S.prepare_data(raw_data)
+    data, warns = prepare_data_cached(raw_data)
 except Exception as e:  # noqa: BLE001
     st.error(f"Could not read the Data file: {e}")
     st.stop()
@@ -186,10 +218,10 @@ for f in pick(up_und, "undelivered"):
     except Exception as e:  # noqa: BLE001
         warns.append(f"Undelivered file “{f.name}” skipped: {e}")
 try:
-    und = S.prepare_undelivered(pd.concat(und_frames, ignore_index=True) if und_frames else None)
+    und = prepare_undelivered_cached(pd.concat(und_frames, ignore_index=True) if und_frames else None)
 except Exception as e:  # noqa: BLE001
     warns.append(f"Undelivered data skipped: {e}")
-    und = S.prepare_undelivered(None)
+    und = prepare_undelivered_cached(None)
 
 quest_frames = []
 for f in pick(up_q, "quest"):
@@ -198,10 +230,10 @@ for f in pick(up_q, "quest"):
     except Exception as e:  # noqa: BLE001
         warns.append(f"Quest file “{f.name}” skipped: {e}")
 try:
-    quest = S.prepare_quest(pd.concat(quest_frames, ignore_index=True) if quest_frames else None, latest_month)
+    quest = prepare_quest_cached(pd.concat(quest_frames, ignore_index=True) if quest_frames else None, latest_month)
 except Exception as e:  # noqa: BLE001
     warns.append(f"Quest data skipped: {e}")
-    quest = S.prepare_quest(None, latest_month)
+    quest = prepare_quest_cached(None, latest_month)
 
 try:
     bfiles = pick(up_br, "branches")
@@ -213,8 +245,8 @@ except Exception as e:  # noqa: BLE001
 
 try:
     rfiles = pick(up_rv, "reviews")
-    reviews = S.prepare_reviews(read_cached(rfiles[0].name, rfiles[0].getvalue(), "reviews")) if rfiles \
-        else S.prepare_reviews(None)
+    reviews = prepare_reviews_cached(read_cached(rfiles[0].name, rfiles[0].getvalue(), "reviews")) if rfiles \
+        else prepare_reviews_cached(None)
 except Exception as e:  # noqa: BLE001
     warns.append(f"Reviews skipped: {e}")
     reviews = S.prepare_reviews(None)
@@ -240,10 +272,16 @@ try:
 except Exception as e:  # noqa: BLE001
     warns.append(f"BDM Transfer & Revoked file skipped: {e}")
 
+has_leave = "leave" in {re.sub(r"[^a-z0-9]", "", str(c).lower()) for c in raw_data.columns}   # Data file has a Leave column
+present_map = X.data_month_values(raw_data, "present")                       # {(emp id, Data Month): days present}
+bmap = X.data_month_values(raw_data, "branch mapped", "branches mapped")     # {(emp id, Data Month): branches mapped}
+if present_map is None:
+    warns.append("The Data file has no “Present” column, so Present days are left out of the Attendance card.")
+
 rules = get_rules()
 monthly = score_all(data, und, quest, branches, rules)
 all_months = sorted(monthly["month"].unique())
-lst = S.listed_bdms(monthly)
+lst = listed_bdms_cached(monthly)
 qmarks = {(r.id, r.month): r.marks for r in quest.itertuples()} if len(quest) else {}
 
 # ----------------------------------------------------------------- page header + tabs
@@ -254,22 +292,35 @@ html(f'<div class="hdr"><div class="hdr-ico">↗</div><div><div class="hdr-t">Pe
 tab_tr, tab_bd, tab_all, tab_rules, tab_chk = st.tabs(
     ["Tracker", "Score Breakdown", "All BDMs", "Score Rules", "Data check"])
 
+# Build this lookup once. The previous implementation filtered the full raw DataFrame
+# for every profile render and again for every PDF.
+def build_area_type_lookup(frame):
+    cols = {str(c).strip().lower(): c for c in frame.columns}
+    c_at, c_id, c_mo = cols.get("area type"), cols.get("ad id"), cols.get("data month")
+    if c_at is None or c_id is None:
+        return {}
+    d = frame[[c_id, c_at] + ([c_mo] if c_mo is not None else [])].copy()
+    d["_id"] = d[c_id].astype("string").str.strip().str.replace(r"\\.0$", "", regex=True)
+    d["_area"] = d[c_at].astype("string").str.strip()
+    d = d[d["_area"].notna() & d["_area"].ne("")]
+    if c_mo is not None:
+        d["_month"] = d[c_mo].astype("string").str.strip().str.replace("’", "'", regex=False)
+        by_month = d.drop_duplicates(["_id", "_month"], keep="last")
+        exact = dict(zip(zip(by_month["_id"], by_month["_month"]), by_month["_area"]))
+    else:
+        exact = {}
+    latest = d.drop_duplicates("_id", keep="last").set_index("_id")["_area"].to_dict()
+    return exact, latest
+
+AREA_TYPE_LOOKUP = build_area_type_lookup(raw_data)
+
 def area_type_for(emp_id, month) -> str:
-    """Area Type straight from the uploaded Data file (latest non-blank value for the BDM in that month)."""
     try:
-        cols = {str(c).strip().lower(): c for c in raw_data.columns}
-        c_at, c_id, c_mo = cols.get("area type"), cols.get("ad id"), cols.get("data month")
-        if c_at is None or c_id is None:
-            return "—"
-        d = raw_data[raw_data[c_id].astype(str).str.strip().str.replace(r"\.0$", "", regex=True) == str(emp_id).strip()]
-        if c_mo is not None:
-            label = pd.Timestamp(month).strftime("%b'%y")
-            dm = d[d[c_mo].astype(str).str.strip().str.replace("’", "'") == label]
-            d = dm if len(dm) else d
-        vals = d[c_at].dropna().astype(str).str.strip()
-        vals = vals[vals != ""]
-        return vals.iloc[-1] if len(vals) else "—"
-    except Exception:  # noqa: BLE001
+        exact, latest = AREA_TYPE_LOOKUP
+        emp = str(emp_id).strip()
+        label = pd.Timestamp(month).strftime("%b'%y")
+        return exact.get((emp, label), latest.get(emp, "—"))
+    except Exception:
         return "—"
 
 
@@ -282,7 +333,7 @@ def pdf_name(name, emp_id) -> str:
 
 @st.cache_data(show_spinner=False, max_entries=500)
 def pdf_for(emp_id, f_lbl, t_lbl, rules_sig, data_sig, x_sig, _f, _t, _monthly, _reviews, _rules, _qmarks, _upto,
-            _awards, _achievement, _tasks=None, _moves=None):
+            _awards, _achievement, _tasks=None, _moves=None, _show_leave=True, _present=None, _bmap=None):
     """One employee's dashboard PDF -> (file name, bytes) or None. Cached, so only built once per selection."""
     pv = S.build_view(_monthly, _reviews, emp_id, _f, _t)
     if pv is None or not pv.months:
@@ -292,7 +343,9 @@ def pdf_for(emp_id, f_lbl, t_lbl, rules_sig, data_sig, x_sig, _f, _t, _monthly, 
                                awards=X.awards_for(_awards, pv.id, pv.months),
                                target=X.target_series(_achievement, pv.id, pv.months),
                                tasks=X.task_series(_tasks, pv.id, pv.months),
-                               moves=X.moves_display(_moves, pv.id))
+                               moves=X.moves_display(_moves, pv.id), show_leave=_show_leave,
+                               present=X.series_for(_present, pv.id, pv.months),
+                               branch_mapped=X.series_for(_bmap, pv.id, pv.months))
     return f"{pdf_name(pv.name, pv.id)}.pdf", b
 
 
@@ -330,17 +383,25 @@ with st.sidebar:
         else:
             _dsig = (len(monthly), round(float(monthly["score"].sum()), 4))
             _rsig = repr(rules)
-            _xsig = (X.sig(awards), X.sig(achievement), X.sig(tasks), X.moves_sig(moves))
-            _files, _skipped = [], []
-            with st.spinner(f"Preparing {len(pdf_ids)} PDF(s) ..."):
-                for _id in pdf_ids:
-                    try:
-                        _r = pdf_for(_id, pdf_from, pdf_to, _rsig, _dsig, _xsig, _pf, _pt, monthly, reviews, rules,
-                                     qmarks, mfmt(latest_month), awards, achievement, tasks, moves)
-                    except Exception as e:  # noqa: BLE001
-                        st.error(f"{S.strip_id(_names[_id])}-{_id}: could not build PDF ({e})")
-                        continue
-                    (_files if _r else _skipped).append(_r if _r else _id)
+            _xsig = (X.sig(awards), X.sig(achievement), X.sig(tasks), X.moves_sig(moves), has_leave,
+                     X.map_sig(present_map), X.map_sig(bmap))
+            _files = st.session_state.get("prepared_pdf_files", [])
+            _skipped = st.session_state.get("prepared_pdf_skipped", [])
+            build_pdfs = st.button("Prepare selected PDF dashboard(s)", key="prepare_pdfs")
+            if build_pdfs:
+                _files, _skipped = [], []
+                with st.spinner(f"Preparing {len(pdf_ids)} PDF(s) ..."):
+                    for _id in pdf_ids:
+                        try:
+                            _r = pdf_for(_id, pdf_from, pdf_to, _rsig, _dsig, _xsig, _pf, _pt, monthly, reviews, rules,
+                                         qmarks, mfmt(latest_month), awards, achievement, tasks, moves, has_leave,
+                                         present_map, bmap)
+                        except Exception as e:  # noqa: BLE001
+                            st.error(f"{S.strip_id(_names[_id])}-{_id}: could not build PDF ({e})")
+                            continue
+                        (_files if _r else _skipped).append(_r if _r else _id)
+                st.session_state["prepared_pdf_files"] = _files
+                st.session_state["prepared_pdf_skipped"] = _skipped
             for _id in _skipped:
                 st.warning(f"{S.strip_id(_names[_id])}-{_id}: no data in the chosen months.")
             if len(_files) == 1:
@@ -391,7 +452,7 @@ with tab_tr:
 
     if v is not None:
         n = len(v.months)
-        wide = n > 8          # many months: one full-width card per row so every chart value stays readable
+        wide = n > 12         # a very long range: one full-width card per row; otherwise two cards per row
         labels = v.labels
         last = n - 1
         LR = v.latest_row
@@ -447,6 +508,8 @@ with tab_tr:
             mlab = "" if v.review_month is None else (v.review_month + pd.DateOffset(months=i)).strftime("%b")
             chips += f'<div class="chip {"on" if i < v.review_cycle else ""}"><b>M{i + 1}</b>{mlab}</div>'
         cyc_txt = "No review yet" if v.review_month is None else f"Month {v.review_cycle} of 6"
+        _bd = X.badges_html(X.awards_for(awards, v.id, v.months))      # BDM of the Month badges, beside the score
+        badge_html = f'<div class="lbl" style="margin-top:14px">BDM OF THE MONTH</div>{_bd}' if _bd else ""
         html(
             '<div class="prof"><div class="prof-l">'
             f'<div class="pills"><div class="pill">{U.esc(LR["designation"]).upper()}</div></div>'
@@ -464,22 +527,43 @@ with tab_tr:
             '<div class="prof-r"><div class="lbl">SINCE FIRST MONTH IN VIEW</div>'
             f'<div class="delta">{delta_txt}</div><div class="csub">{delta_sub}</div>'
             f'<div class="lbl" style="margin-top:14px">MONTHLY REVIEW CYCLE &nbsp;·&nbsp; {cyc_txt}</div>'
-            f'<div class="cycle">{chips}</div></div></div>')
+            f'<div class="cycle">{chips}</div>{badge_html}</div></div>')
 
         # ------------------------------------------------------------- BDM of the Month, Corporate tasks, Target achievement
-        X.render_awards(awards, v.id, v.months)
-        X.render_tasks(tasks, v.id, v.months, labels, show_fig)
-        X.render_target(achievement, v.id, v.months, labels, show_fig)
+        if tasks is not None and achievement is not None and not wide:     # two cards in one row
+            _tc, _gc = st.columns(2)
+            with _tc:
+                X.render_tasks(tasks, v.id, v.months, labels, show_fig, compact=True)
+            with _gc:
+                X.render_target(achievement, v.id, v.months, labels, show_fig, compact=True)
+        else:
+            X.render_tasks(tasks, v.id, v.months, labels, show_fig)
+            X.render_target(achievement, v.id, v.months, labels, show_fig)
         X.render_moves(moves, v.id)
 
         # ------------------------------------------------------------- 01 at a glance
         html('<div class="sec">01 · SELECTED PERIOD AT A GLANCE</div>')
         html(f'<div class="sec-h">{first_lbl} → {last_lbl}: overall score, sales and customer portfolio</div>')
 
+        # Every card has its own month window: it starts at the card's first month with a value and ends at its
+        # last month with a value. Months with nothing recorded in between stay; those before/after are dropped.
+        def lab_of(r):
+            return list(labels)[r[0]:r[1] + 1]
+
+        def mrange(r):
+            return f"{mfmt(v.months[r[0]])} – {mfmt(v.months[r[1]])}"
+
+        def nodata():
+            html('<div class="note">No data for this card in the selected months.</div>')
+
         a, b = cols([1.65, 1], wide)
         with a.container(border=True):
             html('<div class="ct">Performance score by month<span class="tag">out of 100 · each month scored on its own</span></div>')
-            show_fig(U.fig_score(labels, scores))
+            r_sc = U.span(scores)
+            if r_sc is None:
+                nodata()
+            else:
+                show_fig(U.fig_score(lab_of(r_sc), U.cut(r_sc, scores)[0]))
 
             def stat(lbl, val, sub, hl=False):
                 return (f'<div class="stat {"hl" if hl else ""}"><div class="lbl">{lbl}</div>'
@@ -494,9 +578,11 @@ with tab_tr:
                  + '</div>')
 
         leads, opps, won = col("leads"), col("opps"), col("won")
+        lpend, gross, wbs = col("leads_pending"), col("gross"), col("waybills")
         tl, to_, tw = (sum(x for x in s if x is not None) for s in (leads, opps, won))
         with b.container(border=True):
             html('<div class="ct">Sales performance<span class="tag">LEADS → OPPS → WON</span></div>')
+            r_sl = U.span(leads, opps, won, lpend, gross)
             mx = max(tl, 1)
             html('<div class="funnel">'
                  + "".join(
@@ -505,17 +591,20 @@ with tab_tr:
                      for name, val, w, c in (("Leads created", tl, 100, U.DGREEN),
                                              ("Opportunities created", to_, to_ / mx * 100, U.MID),
                                              ("Closed won", tw, tw / mx * 100, U.LIGHT)))
-                 + f'</div><div class="csub">Total for {first_lbl} – {last_lbl}</div>')
-            html(U.month_table(labels, [("Leads created", None, leads), ("Opportunities", None, opps),
-                                        ("Closed won", None, won), ("Leads pending > 1 mo", None, col("leads_pending")),
-                                        ("Gross sales (₹ L)", None, col("gross"))], 0))
+                 + f'</div><div class="csub">Total for {mrange(r_sl) if r_sl else f"{first_lbl} – {last_lbl}"}</div>')
+            if r_sl is None:
+                nodata()
+            else:
+                l_, o_, w_, p_, g_ = U.cut(r_sl, leads, opps, won, lpend, gross)
+                html(U.month_table(lab_of(r_sl), [("Leads created", None, l_), ("Opportunities", None, o_),
+                                                  ("Closed won", None, w_), ("Leads pending > 1 mo", None, p_),
+                                                  ("Gross sales (₹ L)", None, g_)], 0))
             html(f'<div class="note">Over these months: {U.fnum(tl)} leads created, {U.fnum(to_)} opportunities, '
                  f'{U.fnum(tw)} closed won.</div>')
 
         # customer portfolio
         cm = col("cust_mapped")
         sv, sn = col("sales_met"), col("sales_notmet")
-        gross, wbs = col("gross"), col("waybills")
         if wide:
             p1, p2 = st.columns([1, 2])
             p3 = st.container()
@@ -523,7 +612,9 @@ with tab_tr:
             p1, p2, p3 = st.columns([1, 2, 2])
         with p1.container(border=True):
             html('<div class="ct">Customer portfolio</div><div class="csub">Customers mapped to this BDM, their sales and waybills</div>')
-            earlier = "  ·  ".join(f"{labels[i]} {U.fnum(cm[i])}" for i in range(n - 1)) if n > 1 else ""
+            r_cm = U.span(cm)
+            earlier = ("  ·  ".join(f"{labels[i]} {U.fnum(cm[i])}" for i in range(r_cm[0], n - 1))
+                       if r_cm is not None and n > 1 else "")
             html(f'<div class="cgreen"><div class="lbl">CUSTOMERS MAPPED · {mfmt(v.months[last], "%b").upper()}</div>'
                  f'<div class="big-n">{U.fnum(cm[-1])}</div><div style="font-size:11px">{earlier}</div></div>')
             html('<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px">'
@@ -533,10 +624,18 @@ with tab_tr:
                  f'<div class="val">{U.fnum(wbs[-1])}</div></div></div>')
         with p2.container(border=True):
             html('<div class="ct">Sales from mapped customers (₹ lacs)</div>')
-            show_fig(U.fig_sales_stack(labels, sv, sn))
+            r_sv = U.span(sv, sn)
+            if r_sv is None:
+                nodata()
+            else:
+                show_fig(U.fig_sales_stack(lab_of(r_sv), *U.cut(r_sv, sv, sn)))
         with p3.container(border=True):
             html('<div class="ct">Waybills from mapped customers</div>')
-            show_fig(U.fig_line(labels, wbs, "Total waybills", U.INK, 0))
+            r_wb = U.span(wbs)
+            if r_wb is None:
+                nodata()
+            else:
+                show_fig(U.fig_line(lab_of(r_wb), U.cut(r_wb, wbs)[0], "Total waybills", U.INK, 0))
 
         # ------------------------------------------------------------- 02 parameters
         html('<div class="sec">02 · THE REVIEW PARAMETERS, MONTH BY MONTH</div>')
@@ -549,109 +648,162 @@ with tab_tr:
             return (f'<div class="ct">{title}{"<span class=flag>FLAGGED</span>" if flag else ""}'
                     f'<span class="tag">{tag}</span></div>')
 
-        def summary(items, nd=0):
-            if n < 2:
+        def summary(lab, items, nd=0):
+            """First → last value of each series inside the card's own window."""
+            if len(lab) < 2:
                 return ""
             parts = []
             for name, vals in items:
                 f0 = U.fnum(vals[0], nd) if vals[0] is not None else "—"
                 f1 = U.fnum(vals[-1], nd) if vals[-1] is not None else "—"
                 parts.append(f"{name} {f0} → {f1}")
-            return f'<div class="note">{labels[0]} → {labels[-1]}: &nbsp;' + " · ".join(parts) + "</div>"
+            return f'<div class="note">{lab[0]} → {lab[-1]}: &nbsp;' + " · ".join(parts) + "</div>"
 
-        ontime, half, absent = col("ontime"), col("half"), col("absent")
+        ontime, absent, leave = col("ontime"), col("absent"), col("leave")
+        present = X.series_for(present_map, v.id, v.months)        # Present days from the Data file (None: no such column)
         lac, qual, jour = col("lac"), col("quality"), col("journeys")
         met, vis = col("cust_met"), col("visits")
         pend, subm = col("pending"), col("submission")
         esc, appt, pick_ = col("esc"), col("appt"), col("pickup")
-        bm, bv = col("branches_mapped"), col("branch_visits")
+        bm_data = X.series_for(bmap, v.id, v.months)               # Branch Mapped from the Data file, per Data Month
+        bm = bm_data if bm_data is not None else col("branches_mapped")
+        bv = col("branch_visits")
 
         r1a, r1b = cols(2, wide)
         with r1a.container(border=True):
-            html(ct("Attendance", "STACKED DAYS", flagged("attendance", "late", "timing", "absent")))
-            html(U.legend([("On-time days", U.GREEN), ("Half days", U.LIGHT), ("Absent days", U.INK)]))
-            show_fig(U.fig_stack(labels, [("On-time days", U.GREEN, ontime), ("Half days", U.LIGHT, half),
-                                          ("Absent days", U.INK, absent)]).update_layout(showlegend=False))
-            html(U.month_table(labels, [("On-time", U.GREEN, ontime), ("Half days", U.LIGHT, half),
-                                        ("Absent", U.INK, absent)]))
-            html(summary([("on-time", ontime), ("half days", half), ("absent", absent)]))
+            html(ct("Attendance", "DAYS PER MONTH", flagged("attendance", "late", "timing", "absent")))
+            # Present, On time, Leave, Absent (Half days are no longer shown). Present includes the on-time days, so
+            # the four are drawn side by side, not stacked.
+            att = ([("Present", "Present", U.GREEN, present)] if present is not None and any(U.isnum(x) for x in present) else []) \
+                + [("On time", "On time", U.LIGHT, ontime)] \
+                + ([("Leave", "Leave", U.GREY, leave)] if has_leave else []) \
+                + [("Absent", "Absent", U.INK, absent)]
+            r_at = U.span(*[s for *_, s in att])
+            if r_at is None:
+                nodata()
+            else:
+                lab = lab_of(r_at)
+                cs = U.cut(r_at, *[s for *_, s in att])
+                html(U.legend([(nm, c) for nm, _, c, _ in att]))
+                show_fig(U.fig_group(lab, [(nm, c, s) for (nm, _, c, _), s in zip(att, cs)]).update_layout(showlegend=False))
+                html(U.month_table(lab, [(tn, c, s) for (_, tn, c, _), s in zip(att, cs)]))
+                html(summary(lab, [(tn.lower() if tn != "On time" else "on-time", s) for (_, tn, _, _), s in zip(att, cs)]))
+            if has_leave:
+                html('<div class="note">Leave days are shown for information; they are not counted in working days or in the score.</div>')
         with r1b.container(border=True):
             html(ct("Field Activity", "COLUMNS + LINES", flagged("log a call", "quality", "journey")))
-            show_fig(U.fig_bars_line(labels, [("Journeys", U.GREEN, jour), ("Quality events", U.LIGHT, qual)],
-                                     lac, "Log a Call"))
-            html(U.month_table(labels, [("Journeys", U.GREEN, jour), ("Log a Call", U.INK, lac),
-                                        ("Quality", U.LIGHT, qual)]))
-            html(summary([("journeys", jour), ("Log a Call", lac), ("quality events", qual)]))
+            r_fa = U.span(jour, qual, lac)
+            if r_fa is None:
+                nodata()
+            else:
+                lab = lab_of(r_fa)
+                jour_, qual_, lac_ = U.cut(r_fa, jour, qual, lac)
+                show_fig(U.fig_bars_line(lab, [("Journeys", U.GREEN, jour_), ("Quality events", U.LIGHT, qual_)],
+                                         lac_, "Log a Call"))
+                html(U.month_table(lab, [("Journeys", U.GREEN, jour_), ("Log a Call", U.INK, lac_),
+                                         ("Quality", U.LIGHT, qual_)]))
+                html(summary(lab, [("journeys", jour_), ("Log a Call", lac_), ("quality events", qual_)]))
 
         r2a, r2b = cols(2, wide)
         with r2a.container(border=True):
             html(ct("Customers Mapped & Visited", "RINGS", flagged("customer visit", "customer")))
-            html(U.legend([("Share of mapped customers visited", U.GREEN)]))
-            shares = [None if (cm[i] is None or not cm[i] > 0 or met[i] is None) else min(1, met[i] / cm[i])
-                      for i in range(n)]
-            subs = [("" if not has_row(i) else f"{U.fnum(met[i])} of {U.fnum(cm[i])}") for i in range(n)]
-            html(U.rings(labels, shares, subs))
-            html(U.month_table(labels, [("Met", U.GREEN, met), ("Mapped", U.LIGHT, cm), ("Visits", U.INK, vis)]))
-            html(summary([("customers met", met), ("mapped", cm)]))
+            r_cv = U.span(met, cm, vis)
+            if r_cv is None:
+                nodata()
+            else:
+                lab = lab_of(r_cv)
+                shares = [None if (cm[i] is None or not cm[i] > 0 or met[i] is None) else min(1, met[i] / cm[i])
+                          for i in range(n)]
+                subs = [("" if not has_row(i) else f"{U.fnum(met[i])} of {U.fnum(cm[i])}") for i in range(n)]
+                sh_, sb_, met_, cm_, vis_ = U.cut(r_cv, shares, subs, met, cm, vis)
+                html(U.legend([("Share of mapped customers visited", U.GREEN)]))
+                html(U.rings(lab, sh_, sb_))
+                html(U.month_table(lab, [("Met", U.GREEN, met_), ("Mapped", U.LIGHT, cm_), ("Visits", U.INK, vis_)]))
+                html(summary(lab, [("customers met", met_), ("mapped", cm_)]))
         with r2b.container(border=True):
             html(ct("Submission & Pending Tasks", "COLUMNS + LINE", flagged("task")))
-            html(U.legend([("Pending general tasks", U.INK), ("Submission tasks completed", U.GREEN)]))
-            show_fig(U.fig_bars_line(labels, [("Pending general tasks", U.INK, pend)], subm,
-                                     "Submission tasks completed").update_layout(showlegend=False))
-            html(U.month_table(labels, [("Pending", U.INK, pend), ("Submission", U.GREEN, subm)]))
-            html(summary([("pending", pend), ("submission tasks", subm)]))
+            r_sp = U.span(pend, subm)
+            if r_sp is None:
+                nodata()
+            else:
+                lab = lab_of(r_sp)
+                pend_, subm_ = U.cut(r_sp, pend, subm)
+                html(U.legend([("Pending general tasks", U.INK), ("Submission tasks completed", U.GREEN)]))
+                show_fig(U.fig_bars_line(lab, [("Pending general tasks", U.INK, pend_)], subm_,
+                                         "Submission tasks completed").update_layout(showlegend=False))
+                html(U.month_table(lab, [("Pending", U.INK, pend_), ("Submission", U.GREEN, subm_)]))
+                html(summary(lab, [("pending", pend_), ("submission tasks", subm_)]))
 
         r3a, r3b = cols(2, wide)
         with r3a.container(border=True):
-            html(ct("Waybill Escalations", "TREND LINE", flagged("escalation")))
-            show_fig(U.fig_line(labels, esc, "Escalations", U.INK, 0))
-            html(U.month_table(labels, [("Escalations", U.INK, esc)]))
-            html(summary([("escalations", esc)]))
+            # Waybill escalations, appointment delivery and pickup requests in ONE combo chart:
+            # appointments and pickups as columns, escalations as the line floating above them.
+            html(ct("Escalations, Appointments &amp; Pickups", "COMBO",
+                    flagged("escalation", "appointment", "pickup")))
+            r_ep = U.span(esc, appt, pick_)
+            if r_ep is None:
+                nodata()
+            else:
+                lab = lab_of(r_ep)
+                esc_, appt_, pick__ = U.cut(r_ep, esc, appt, pick_)
+                show_fig(U.fig_bars_line(lab, [("Appointment deliveries", U.GREEN, appt_),
+                                               ("Pickup requests", U.LIGHT, pick__)], esc_, "Waybill escalations"))
+                html(U.month_table(lab, [("Escalations", U.INK, esc_), ("Appointments", U.GREEN, appt_),
+                                         ("Pickups", U.LIGHT, pick__)]))
+                html(summary(lab, [("escalations", esc_), ("appointment deliveries", appt_), ("pickup requests", pick__)]))
         with r3b.container(border=True):
             html(ct("Branches Mapped & Visited", "DOT COUNT", flagged("branch")))
-            html(U.legend([("Visited", U.GREEN), ("Not visited", U.GREY)]))
-            html(U.branch_dots(labels, [None if not has_row(i) else bm[i] for i in range(n)],
-                               [None if not has_row(i) else bv[i] for i in range(n)]))
-            html(U.month_table(labels, [("Visits", U.GREEN, bv), ("Mapped", U.GREY, bm)]))
-            html(summary([("branch visits", bv), ("mapped", bm)]))
-
-        r4a, r4b = cols(2, wide)
-        with r4a.container(border=True):
-            html(ct("Appointment Delivery", "TREND LINE", flagged("appointment")))
-            show_fig(U.fig_line(labels, appt, "Appointment deliveries", U.INK, 0))
-            html(U.month_table(labels, [("Deliveries", U.GREEN, appt)]))
-            html(summary([("appointment deliveries", appt)]))
-        with r4b.container(border=True):
-            html(ct("Pickup Request", "LOLLIPOP", flagged("pickup")))
-            show_fig(U.fig_lollipop(labels, pick_, "Pickup requests raised"))
-            html(U.month_table(labels, [("Pickups", U.GREEN, pick_)]))
-            html(summary([("pickup requests", pick_)]))
+            bm_c = [None if not has_row(i) else bm[i] for i in range(n)]
+            bv_c = [None if not has_row(i) else bv[i] for i in range(n)]
+            r_br = U.span(bm_c, bv_c)
+            if r_br is None:
+                nodata()
+            else:
+                lab = lab_of(r_br)
+                bm_, bv_ = U.cut(r_br, bm_c, bv_c)
+                html(U.legend([("Visited", U.GREEN), ("Not visited", U.GREY)]))
+                html(U.branch_dots(lab, bm_, bv_))
+                html(U.month_table(lab, [("Visits", U.GREEN, bv_), ("Mapped", U.GREY, bm_)]))
+                html(summary(lab, [("branch visits", bv_), ("mapped", bm_)]))
 
         r5a, r5b = cols(2, wide)
         with r5a.container(border=True):
             html(ct("Excellence Quest", "QUEST MARKS", flagged("quest")))
-            qm = []
+            qm, qres = [], []
             for i in range(n):
                 val = qmarks.get((v.id, v.months[i]))
                 qm.append(None if (not has_row(i) or val is None or pd.isna(val)) else min(1, float(val)))
-            html(U.rings(labels, qm, [("" if not has_row(i) else "Quest marks") for i in range(n)]))
-            st_html = ""
-            for i in range(n):
-                res = "" if not has_row(i) else str(v.rows[i]["quest_result"]).strip()
-                cls = "q" if res == "Qualified" else ("n" if res else "x")
-                st_html += (f'<div><div class="m">{labels[i].upper()}</div>'
-                            f'<div class="stt {cls}">{U.esc(res) if res else "No quest"}</div></div>')
-            html(f'<div class="qrow">{st_html}</div>')
+                qres.append("" if not has_row(i) else str(v.rows[i]["quest_result"]).strip())
+            r_qu = U.span([1.0 if (qm[i] is not None or qres[i]) else None for i in range(n)])
+            if r_qu is None:
+                nodata()
+            else:
+                lab = lab_of(r_qu)
+                qm_, qres_ = U.cut(r_qu, qm, qres)
+                html(U.rings(lab, qm_, [("" if not has_row(r_qu[0] + j) else "Quest marks") for j in range(len(lab))]))
+                st_html = ""
+                for j in range(len(lab)):
+                    res = qres_[j]
+                    cls = "q" if res == "Qualified" else ("n" if res else "x")
+                    st_html += (f'<div><div class="m">{lab[j].upper()}</div>'
+                                f'<div class="stt {cls}">{U.esc(res) if res else "No quest"}</div></div>')
+                html(f'<div class="qrow">{st_html}</div>')
             html('<div class="note">Qualified, Not Qualified or Not Attended, with the marks scored. '
                  '"No quest" = no result in the Quest sheet for that month.</div>')
         with r5b.container(border=True):
             html(ct("Undelivered", "WAYBILLS", flagged("undelivered")))
             und_v = col("undelivered")
-            cells = "".join(
-                f'<div class="dotsc"><div class="big-n">{U.fnum(und_v[i]) if und_v[i] is not None else "—"}</div>'
-                f'<div>{"waybills" if und_v[i] is not None else "No data"}</div><div>{labels[i]}</div></div>'
-                for i in range(n))
-            html(f'<div class="dotsrow" style="margin-top:22px">{cells}</div>')
+            r_un = U.span(und_v)
+            if r_un is None:
+                nodata()
+            else:
+                lab = lab_of(r_un)
+                und_w = U.cut(r_un, und_v)[0]
+                cells = "".join(
+                    f'<div class="dotsc"><div class="big-n">{U.fnum(und_w[j]) if und_w[j] is not None else "—"}</div>'
+                    f'<div>{"waybills" if und_w[j] is not None else "No data"}</div><div>{lab[j]}</div></div>'
+                    for j in range(len(lab)))
+                html(f'<div class="dotsrow" style="margin-top:22px">{cells}</div>')
             html('<div class="note">Snapshot for the month it was taken (Undelivered sheet). Not in the snapshot = 0.</div>')
 
         # ------------------------------------------------------------- 03 review notes
@@ -727,7 +879,7 @@ with tab_all:
     st.subheader("All BDMs — performance score by month")
     st.caption("Score out of 100 for each month. Blank = no data or not scored that month. "
                "Filter by region, area, manager or role.")
-    tbl = S.all_bdm_table(monthly)
+    tbl = all_bdm_table_cached(monthly)
     tbl["Joined"] = tbl["Joined"].map(lambda x: (lambda t: "" if pd.isna(t) else f"{t.day} {t:%b %Y}")(S.parse_created(x)))
     f1, f2, f3, f4, f5 = st.columns(5)
     sel_reg = f1.multiselect("Region", sorted(tbl["Region"].unique()))
@@ -843,8 +995,13 @@ with tab_chk:
     missing_u = [m.strftime("%b %Y") for m in all_months if m not in set(und_m)]
     if missing_u:
         st.caption("Undelivered is left out of the score for: " + ", ".join(missing_u))
-    st.write(f"**Branch Mapping:** {len(branches):,} BDMs with branches"
-             + f" · {int((~lst['id'].isin(branches.keys())).sum()):,} listed BDMs have none (Branches visited left out)")
+    if bmap is not None:
+        st.write(f"**Branch Mapped (Data file):** {len(bmap):,} BDM-months with a value, each read from its own Data Month")
+        st.caption("The Branches card uses these per-month values. The Branch Mapping file is still what the score uses.")
+    else:
+        st.write(f"**Branch Mapping:** {len(branches):,} BDMs with branches"
+                 + f" · {int((~lst['id'].isin(branches.keys())).sum()):,} listed BDMs have none (Branches visited left out)")
+        st.caption("No “Branch Mapped” column in the Data file, so the Branches card uses the Branch Mapping file.")
     st.write(f"**Reviews:** {len(reviews):,} logged")
     st.markdown("**Designations → score set**")
     ds = monthly.groupby(["designation", "set"]).size().reset_index(name="BDM-months")

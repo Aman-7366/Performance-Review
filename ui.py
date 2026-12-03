@@ -4,8 +4,10 @@ from __future__ import annotations
 import html as _html
 
 import plotly.graph_objects as go
+import streamlit as st
 
 GREEN, DGREEN, MID, LIGHT = "#16A51E", "#0E6B14", "#3C9A39", "#9BD39E"
+AMBER = "#E3A72F"          # leave days
 BG, INK, MUTED, GREY, TRACK = "#E2F1E3", "#141414", "#5A635D", "#B9C6BF", "#D5E6D6"
 FONT_SERIF = "Georgia, 'Source Serif Pro', 'Times New Roman', serif"
 FONT_SANS = "'Segoe UI', Inter, Helvetica, Arial, sans-serif"
@@ -130,6 +132,21 @@ def clean(v):
     return v if isnum(v) else None
 
 
+def span(*series):
+    """Month window of ONE card. Starts at the first month where any of the series has a value and ends at the
+    last such month; months with nothing recorded in between stay (gaps are kept), nothing recorded before the
+    first or after the last value is dropped. Returns (lo, hi) inclusive, or None when no series has a value."""
+    n = max((len(s) for s in series), default=0)
+    hit = [i for i in range(n) if any(i < len(s) and isnum(s[i]) for s in series)]
+    return (hit[0], hit[-1]) if hit else None
+
+
+def cut(rng, *seqs):
+    """Slice every sequence to the window returned by span()."""
+    lo, hi = rng
+    return [list(s[lo:hi + 1]) for s in seqs]
+
+
 # ---------------------------------------------------------------- html widgets
 def legend(items) -> str:
     return '<div class="lg">' + "".join(
@@ -192,13 +209,13 @@ def _seg(v, d=0) -> str:
 
 
 def _txtcol(c) -> str:
-    return INK if c in (LIGHT, GREY) else "#fff"
+    return INK if c in (LIGHT, GREY, AMBER) else "#fff"
 
 
 def _base(fig, h=260, legend_on=True):
-    many = _nx(fig) > 8              # many months: taller chart and bigger type so every value stays readable
+    many = _nx(fig) > 12             # very many months: a little taller and bigger type so values stay readable
     if many:
-        h = int(h * 1.3)
+        h = int(h * 1.2)
     fig.update_layout(
         height=h, margin=dict(l=8, r=8, t=24 if legend_on else 8, b=8), paper_bgcolor="#fff", plot_bgcolor="#fff",
         font=dict(family=FONT_SANS, size=12 if many else 11, color=INK), showlegend=legend_on, bargap=0.45,
@@ -208,6 +225,7 @@ def _base(fig, h=260, legend_on=True):
     return fig
 
 
+@st.cache_data(show_spinner=False, max_entries=256)
 def fig_score(labels, scores):
     fig = go.Figure(go.Scatter(
         x=labels, y=[clean(s) for s in scores], mode="lines+markers+text", connectgaps=False,
@@ -218,6 +236,7 @@ def fig_score(labels, scores):
     return fig
 
 
+@st.cache_data(show_spinner=False, max_entries=256)
 def fig_stack(labels, series):
     """series: [(name, colour, values)] stacked columns."""
     fig = go.Figure()
@@ -229,6 +248,7 @@ def fig_stack(labels, series):
     return _base(fig, 250)
 
 
+@st.cache_data(show_spinner=False, max_entries=256)
 def fig_stack_dec(labels, series, d=1):
     fig = go.Figure()
     for n, c, v in series:
@@ -239,43 +259,47 @@ def fig_stack_dec(labels, series, d=1):
     return _base(fig, 250)
 
 
-def _bars_line_split(labels, bars, line, line_name):
-    """Many months: columns on top, the line in its own panel below, so labels never sit on each other."""
-    from plotly.subplots import make_subplots
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.68, 0.32], vertical_spacing=0.09)
-    top = 1
-    for n, c, v in bars:
-        fig.add_bar(x=labels, y=[clean(x) for x in v], name=n, marker_color=c,
-                    text=[fnum(x, 0, "") for x in v], textposition="outside", textfont=dict(size=11),
-                    cliponaxis=False, row=1, col=1)
-        top = max([top] + [x for x in v if isnum(x)])
-    fig.add_scatter(x=labels, y=[clean(x) for x in line], name=line_name, mode="lines+markers+text",
-                    text=[fnum(x, 0, "") for x in line], textposition="top center", connectgaps=False,
-                    textfont=dict(size=11), cliponaxis=False,
-                    line=dict(color=INK, width=2, dash="dash"), marker=dict(size=7, color=INK), row=2, col=1)
-    lm = max([1] + [x for x in line if isnum(x)])
-    fig.update_layout(barmode="group", bargroupgap=0.05)
-    _base(fig, 330)
-    fig.update_yaxes(range=[0, top * 1.2 + 1], row=1, col=1)
-    fig.update_yaxes(range=[0, lm * 1.45 + 1], row=2, col=1, title_text=line_name, title_font=dict(size=11))
+@st.cache_data(show_spinner=False, max_entries=256)
+def fig_group(labels, series, d=0):
+    """series: [(name, colour, values)] as side-by-side columns, the value on top of each column.
+    Used where the series overlap (e.g. Present includes On time), so stacking them would double count."""
+    fig = go.Figure()
+    k, n = len(series), len(labels)
+    show = n * k <= 40                      # a dense chart keeps its numbers in the table underneath
+    for nm, c, v in series:
+        fig.add_bar(x=labels, y=[clean(x) for x in v], name=nm, marker_color=c,
+                    text=[fnum(x, d, "") for x in v] if show else None, textposition="outside", cliponaxis=False,
+                    textfont=dict(size=10 if k <= 3 else 9, color=INK))
+    fig.update_layout(barmode="group", bargroupgap=0.04)
+    _base(fig, 250)
+    fig.update_layout(bargap=0.22)
+    fig.update_yaxes(rangemode="tozero")
     return fig
 
 
+@st.cache_data(show_spinner=False, max_entries=256)
 def fig_bars_line(labels, bars, line, line_name):
-    """bars: [(name, colour, values)] grouped columns + one line (secondary look, same axis)."""
-    if len(labels) > 6:
-        return _bars_line_split(labels, bars, line, line_name)
+    """Combo chart in ONE panel: columns use the lower band, the line (secondary axis) floats above them,
+    so neither hides the other's value labels and the card stays short."""
     fig = go.Figure()
+    bmax = max([1] + [x for _, _, v in bars for x in v if isnum(x)])
+    lmax = max([1] + [x for x in line if isnum(x)])
     for n, c, v in bars:
         fig.add_bar(x=labels, y=[clean(x) for x in v], name=n, marker_color=c,
-                    text=[fnum(x, 0, "") for x in v], textposition="outside")
-    fig.add_scatter(x=labels, y=[clean(x) for x in line], name=line_name, mode="lines+markers+text",
+                    text=[fnum(x, 0, "") for x in v], textposition="outside", cliponaxis=False)
+    fig.add_scatter(x=labels, y=[clean(x) for x in line], name=line_name, yaxis="y2", mode="lines+markers+text",
                     text=[fnum(x, 0, "") for x in line], textposition="top center", connectgaps=False,
-                    line=dict(color=INK, width=2, dash="dash"), marker=dict(size=7, color=INK))
-    fig.update_layout(barmode="group")
-    return _base(fig, 260)
+                    cliponaxis=False, line=dict(color=INK, width=2, dash="dash"), marker=dict(size=7, color=INK))
+    fig.update_layout(barmode="group", bargroupgap=0.05)
+    _base(fig, 290)
+    fig.update_layout(
+        yaxis=dict(range=[0, bmax * 2.4], tickvals=sorted({0, round(bmax / 2), round(bmax)})),
+        yaxis2=dict(overlaying="y", side="right", range=[-lmax * 1.3, lmax * 1.35], showgrid=False,
+                    showticklabels=False, zeroline=False))
+    return fig
 
 
+@st.cache_data(show_spinner=False, max_entries=256)
 def fig_line(labels, values, name, color=INK, d=0):
     fig = go.Figure(go.Scatter(
         x=labels, y=[clean(v) for v in values], name=name, mode="lines+markers+text", connectgaps=False,
@@ -286,6 +310,7 @@ def fig_line(labels, values, name, color=INK, d=0):
     return fig
 
 
+@st.cache_data(show_spinner=False, max_entries=256)
 def fig_lollipop(labels, values, name):
     ys = [clean(v) for v in values]
     fig = go.Figure(go.Bar(x=labels, y=ys, width=0.07, marker_color=GREY, name=name, showlegend=False))
@@ -296,6 +321,7 @@ def fig_lollipop(labels, values, name):
     return fig
 
 
+@st.cache_data(show_spinner=False, max_entries=256)
 def fig_sales_stack(labels, vis, notvis):
     fig = go.Figure()
     fig.add_bar(x=labels, y=[clean(x) for x in vis], name="Visited customers", marker_color=GREEN,

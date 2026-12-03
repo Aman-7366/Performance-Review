@@ -20,7 +20,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-from reportlab.graphics.shapes import Circle, Drawing, Polygon, PolyLine, Rect  # noqa: E402
+from reportlab.graphics.shapes import Circle, Drawing, Group, Polygon, PolyLine, Rect  # noqa: E402
 from reportlab.lib import colors  # noqa: E402
 from reportlab.lib.pagesizes import A4, landscape  # noqa: E402
 from reportlab.lib.styles import ParagraphStyle  # noqa: E402
@@ -33,6 +33,7 @@ from reportlab.platypus import (BaseDocTemplate, CondPageBreak, Frame, Image, Ke
 # ------------------------------------------------------------------ palette
 GREEN, DGREEN, MID, LIGHT = "#16A51E", "#0E6B14", "#5BBF62", "#A8D5AB"
 INK, GREY, RED, BORDER = "#141414", "#BDBDBD", "#b3261e", "#d9d9d9"
+AMBER = "#E3A72F"
 hx = colors.HexColor
 
 
@@ -79,8 +80,17 @@ def mfmt(ts, f="%b %Y") -> str:
     return "" if ts is None or pd.isna(ts) else ts.strftime(f)
 
 
+def _span(*series):
+    """Month window of ONE card: from the first month where any series has a value to the last such month.
+    Months with nothing recorded in between stay; those before the first / after the last value are dropped.
+    Returns (lo, hi) inclusive, or None when no series has a value."""
+    n = max((len(s) for s in series), default=0)
+    hit = [i for i in range(n) if any(i < len(s) and isnum(s[i]) for s in series)]
+    return (hit[0], hit[-1]) if hit else None
+
+
 # ------------------------------------------------------------------ matplotlib charts
-CHART_W, CHART_H = 3.8, 1.6   # sized for the half-width cards on a portrait page
+CHART_W, CHART_H = 3.8, 1.3   # sized for the half-width cards on a portrait page
 # "wide" mode (more than 8 months): the parameter cards are full width, so charts are drawn wider and
 # every value label is shown. build_dashboard_pdf sets this for each PDF.
 _SIZE = {"w": CHART_W, "h": CHART_H, "wide": False}
@@ -97,8 +107,10 @@ def _new(labels, w=None, h=None):
         ax.spines[s].set_color("#999999")
     ax.tick_params(labelsize=6.5, length=2, colors="#444444")
     ax.set_xticks(range(n))
-    rot = n > (18 if (_SIZE["wide"] and w >= 6) else 8)      # narrow charts rotate their month labels sooner
-    ax.set_xticklabels(labels, rotation=45 if rot else 0, ha="right" if rot else "center")
+    rot = n > 18                                              # very many months: slanted labels
+    two_line = n > 8 and not rot and w < 6                    # half-width charts: "Oct\n25" instead of slanting
+    ax.set_xticklabels([l.replace(" ", "\n") for l in labels] if two_line else labels,
+                       rotation=45 if rot else 0, ha="right" if rot else "center")
     ax.set_xlim(-0.6, n - 0.4)
     ax.grid(axis="y", color="#e6e6e6", lw=0.6)
     ax.set_axisbelow(True)
@@ -139,13 +151,13 @@ def _grouped(ax, labels, series, nd=0):
         a = arr(vals)
         xs = np.arange(n) - 0.4 + w * (j + 0.5)
         ax.bar(xs, np.nan_to_num(a), w * 0.92, color=color, label=name)
-        if (n <= 10 or _SIZE["wide"]) and k <= 3:
-            _vlabels(ax, xs, a, nd)
+        if (n <= 12 and k <= 3) or (k == 4 and n <= 6):
+            _vlabels(ax, xs, a, nd, size=5.2 if k == 4 else None)
     ax.margins(y=0.15)
 
 
 def ch_score(labels, scores):
-    fig, ax = _new(labels, w=6.4, h=1.55)
+    fig, ax = _new(labels, w=6.4, h=0.95)
     a = arr(scores)
     xs = np.arange(len(labels))
     ax.bar(xs, np.nan_to_num(a), 0.55, color=LIGHT)
@@ -165,7 +177,7 @@ def ch_stack(labels, series, nd=0):
     for name, color, vals in series:
         a = np.nan_to_num(arr(vals))
         ax.bar(range(n), a, 0.6, bottom=bottom, color=color, label=name)
-        if n <= 10 or _SIZE["wide"]:                      # value inside each segment that is tall enough
+        if n <= 12:                                       # value inside each segment that is tall enough
             tc = "#1a1a1a" if color in (LIGHT, GREY) else "white"
             for x, v0, b0 in zip(range(n), a, bottom):
                 if v0 >= floor:
@@ -176,50 +188,27 @@ def ch_stack(labels, series, nd=0):
     return _png(fig, ax)
 
 
-def _bars_line_split(labels, bars, line_name, line_vals, line_color):
-    """Wide mode: columns on top, the line in its own panel underneath, so no label sits on another."""
-    n = len(labels)
-    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(_SIZE["w"], _SIZE["h"] * 1.55), dpi=200, sharex=True,
-                                  gridspec_kw={"height_ratios": [3, 1.35], "hspace": 0.1})
-    for a_ in (ax, ax2):
-        for s in ("top", "right"):
-            a_.spines[s].set_visible(False)
-        for s in ("left", "bottom"):
-            a_.spines[s].set_color("#999999")
-        a_.tick_params(labelsize=6.5, length=2, colors="#444444")
-        a_.grid(axis="y", color="#e6e6e6", lw=0.6)
-        a_.set_axisbelow(True)
-    ax.set_xlim(-0.6, n - 0.4)
-    ax2.set_xticks(range(n))
-    ax2.set_xticklabels(labels, rotation=45 if n > 18 else 0, ha="right" if n > 18 else "center")
-    _grouped(ax, labels, bars)
-    xs = np.arange(n)
-    a = arr(line_vals)
-    ax2.plot(xs, a, color=line_color, marker="o", ms=3.5, lw=1.5, label=line_name)
-    _vlabels(ax2, xs, a, 0, dy=0)
-    ax2.set_ylim(bottom=0)
-    ax2.margins(y=0.4)
-    ax2.set_ylabel(line_name, fontsize=6, color="#444444")
-    h1, l1 = ax.get_legend_handles_labels()
-    h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, fontsize=6, frameon=False, ncol=4, loc="lower left",
-              bbox_to_anchor=(0, 1.0), handlelength=1.2, columnspacing=1.2)
-    return _png(fig)
-
-
 def ch_bars_line(labels, bars, line_name, line_vals, line_color=INK):
-    if _SIZE["wide"]:
-        return _bars_line_split(labels, bars, line_name, line_vals, line_color)
+    """Combo chart in ONE panel: columns use the lower part, the line (secondary axis) floats above them,
+    so neither hides the other's value labels."""
     fig, ax = _new(labels)
+    n = len(labels)
+    xs = np.arange(n)
     _grouped(ax, labels, bars)
+    allv = [float(x) for _, _, v in bars for x in arr(v) if not np.isnan(x)]
+    bmax = max([1.0] + allv)
+    ax.set_ylim(0, bmax * 2.35)
+    ax.set_yticks(sorted({0.0, round(bmax / 2), float(round(bmax))}))
     ax2 = ax.twinx()
-    a = arr(line_vals)
-    ax2.plot(range(len(labels)), a, color=line_color, marker="o", ms=3.5, lw=1.5, label=line_name)
-    ax2.tick_params(labelsize=6.5, length=2, colors="#444444")
-    for s in ("top",):
-        ax2.spines[s].set_visible(False)
-    ax2.set_ylim(bottom=0)
-    ax2.margins(y=0.15)
+    a_ = arr(line_vals)
+    lmax = float(np.nanmax(a_)) if not np.all(np.isnan(a_)) else 1.0
+    lmax = max(lmax, 1.0)
+    ax2.plot(xs, a_, color=line_color, marker="o", ms=3.4, lw=1.4, label=line_name)
+    ax2.set_ylim(-lmax * 1.3, lmax * 1.35)
+    ax2.set_yticks([])
+    for sp in ("top", "right"):
+        ax2.spines[sp].set_visible(False)
+    _vlabels(ax2, xs, a_, 0, dy=0)
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
     ax.legend(h1 + h2, l1 + l2, fontsize=6, frameon=False, ncol=4, loc="lower left",
@@ -241,7 +230,7 @@ def ch_line(labels, vals, name, color=INK, nd=0):
     a = arr(vals)
     xs = np.arange(len(labels))
     ax.plot(xs, a, color=color, marker="o", ms=4, lw=1.6, label=name)
-    if len(labels) <= 12 or _SIZE["wide"]:
+    if len(labels) <= 14:
         _vlabels(ax, xs, a, nd, dy=0)
     ax.set_ylim(bottom=0)
     ax.margins(y=0.2)
@@ -277,7 +266,7 @@ def ch_quest(labels, marks, results):
 
 
 def ch_funnel(items):
-    fig, ax = plt.subplots(figsize=(5.2, 1.0), dpi=200)
+    fig, ax = plt.subplots(figsize=(5.2, 0.8), dpi=200)
     names = [i[0] for i in items][::-1]
     vals = [i[1] for i in items][::-1]
     cols = [i[2] for i in items][::-1]
@@ -311,6 +300,7 @@ def _styles():
         "pill": ParagraphStyle("pill", fontName=BOLD, fontSize=6.5, leading=8, textColor=hx(DGREEN)),
         "quote": ParagraphStyle("quote", fontName=ITAL, fontSize=9, leading=12.5, textColor=hx(INK)),
         "big": ParagraphStyle("big", fontName=BOLD, fontSize=22, leading=26, textColor=hx(INK)),
+        "big2": ParagraphStyle("big2", fontName=BOLD, fontSize=16, leading=19, textColor=hx(INK)),
         "wl": ParagraphStyle("wl", fontName=BOLD, fontSize=6.2, leading=8, textColor=colors.white),
         "ws": ParagraphStyle("ws", fontName=FONT, fontSize=7, leading=9, textColor=colors.white),
         "wb": ParagraphStyle("wb", fontName=BOLD, fontSize=34, leading=38, textColor=colors.white, alignment=1),
@@ -418,77 +408,57 @@ def _award_icon(cat, size=22):
     return d
 
 
-def awards_block(awards, FW, GAP):
-    """Green cards: awards = [(category title, [month chips])] for the months in view (from extras.awards_for)."""
-    if not awards:
-        return Paragraph("No BDM of the Month awards in the selected period.",
-                         ParagraphStyle("na", fontName=FONT, fontSize=7, leading=9, textColor=hx("#555555")))
-    per_row = 3
-    cw = (FW - (per_row - 1) * GAP) / per_row
-    t_style = ParagraphStyle("awt", fontName=BOLD, fontSize=6.8, leading=8.6, textColor=colors.white)
-    chip_style = ParagraphStyle("awc", fontName=BOLD, fontSize=6.6, leading=8, textColor=hx(DGREEN), alignment=1)
-    cards = []
-    for cat, labs in awards:
-        chip_w = 34 if any(" " in lb for lb in labs) else 28
-        chip_rows = []
-        for i in range(0, len(labs), 4):
-            row_labs = labs[i:i + 4]
-            cells, widths = [], []
-            for j, lb in enumerate(row_labs):
-                if j:
-                    cells.append("")
-                    widths.append(3)
-                cells.append(Paragraph(esc(lb), chip_style))
-                widths.append(chip_w)
-            chip_rows.append((cells, widths))
-        chips = []
-        for cells, widths in chip_rows:
-            t = Table([cells], colWidths=widths, hAlign="LEFT")
-            sty = [("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-                   ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2)]
-            for k in range(0, len(cells), 2):
-                sty.append(("BACKGROUND", (k, 0), (k, 0), colors.white))
-            for k in range(1, len(cells), 2):
-                sty += [("LEFTPADDING", (k, 0), (k, 0), 0), ("RIGHTPADDING", (k, 0), (k, 0), 0)]
-            t.setStyle(TableStyle(sty))
-            chips += [t, Spacer(1, 2)]
-        head = Table([[_award_icon(cat), Paragraph(esc(str(cat).upper()), t_style)]],
-                     colWidths=[28, cw - 20 - 28], hAlign="LEFT")
-        head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                                  ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
-                                  ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
-        card_t = Table([[head], [Spacer(1, 4)], [chips]], colWidths=[cw], hAlign="LEFT")
-        card_t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), hx(DGREEN)),
-                                    ("LEFTPADDING", (0, 0), (-1, -1), 10), ("RIGHTPADDING", (0, 0), (-1, -1), 10),
-                                    ("TOPPADDING", (0, 0), (-1, -1), 7), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-                                    ("VALIGN", (0, 0), (-1, -1), "TOP")]))
-        cards.append(card_t)
+def _badge_icon(cat, size=26):
+    """Octagon badge: white ring, green face, white glyph."""
+    d = Drawing(size, size)
+    def octagon(inset, fill):
+        s_ = size - 2 * inset
+        o = inset
+        pts = [(.3, 0), (.7, 0), (1, .3), (1, .7), (.7, 1), (.3, 1), (0, .7), (0, .3)]
+        flat = []
+        for px, py in pts:
+            flat += [o + px * s_, o + py * s_]
+        d.add(Polygon(flat, fillColor=fill, strokeColor=None))
+    octagon(0, colors.white)
+    octagon(2, hx(GREEN))
+    glyph = _award_icon(cat, 22)
+    g = Group(*glyph.contents[1:])                   # skip the round background of the small icon
+    k = (size - 6) / 22                              # fit the glyph inside the face of the octagon
+    g.transform = (k, 0, 0, k, 3, 3)
+    d.add(g)
+    return d
+
+
+def badges_strip(awards, width):
+    """'BDM of the Month' strip for the profile card: one octagon badge per award with its title and month chips."""
+    per = 5
+    cw = width / per
+    t_style = ParagraphStyle("bgt", fontName=BOLD, fontSize=5.3, leading=6.4, textColor=hx(INK), alignment=1)
+    c_style = ParagraphStyle("bgc", fontName=BOLD, fontSize=5.6, leading=8, textColor=hx(INK), alignment=1)
     rows = []
-    for i in range(0, len(cards), per_row):
-        chunk = cards[i:i + per_row]
-        cells, widths = [], []
-        for j in range(per_row):
-            if j:
-                cells.append("")
-                widths.append(GAP)
-            cells.append(chunk[j] if j < len(chunk) else "")
-            widths.append(cw)
-        t = Table([cells], colWidths=widths, hAlign="LEFT")
-        t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                               ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
-                               ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
-        rows += [t, Spacer(1, GAP)]
-    return rows
+    for i in range(0, len(awards), per):
+        cells = []
+        for title, chips in awards[i:i + per]:
+            chip_txt = "&nbsp;".join(f'<font backColor="{DGREEN}" color="white">&nbsp;{esc(c)}&nbsp;</font>' for c in chips)
+            cells.append([_badge_icon(title), Spacer(1, 2), Paragraph(esc(str(title).upper()), t_style),
+                          Spacer(1, 2), Paragraph(chip_txt, c_style)])
+        cells += [""] * (per - len(cells))
+        rows.append(cells)
+    t = Table(rows, colWidths=[cw] * per, hAlign="LEFT")
+    t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                           ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                           ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
+    return t
 
 
 def _target_colour(p):
     return GREEN if p >= 100 else (LIGHT if p >= 75 else INK)
 
 
-def ch_target(labels, vals):
+def ch_target(labels, vals, w=4.7, h=1.9):
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
-    fig, ax = _new(labels, w=4.7, h=1.9)
+    fig, ax = _new(labels, w=w, h=h)
     a = arr(vals)
     xs = np.arange(len(labels))
     for x, v in zip(xs, a):
@@ -509,14 +479,15 @@ def ch_target(labels, vals):
     return _png(fig)
 
 
-def tasks_items(tasks, labels, inner_w):
+def tasks_items(tasks, labels, inner_w, half=False):
     """Flowables for the 'Corporate tasks' card. tasks = {'created','completed','pct'} lists (extras.task_series)."""
     cr, co, pc = tasks["created"], tasks["completed"], tasks["pct"]
-    n = len(labels)
-    has = [cr[i] is not None or co[i] is not None for i in range(n)]
-    if not any(has):
+    r_ = _span(cr, co)                                # chart runs from its first month with a value to its last
+    if r_ is None:
         return [Paragraph("No corporate task data for this BDM in the selected period.",
                           ParagraphStyle("na3", fontName=FONT, fontSize=7, leading=9, textColor=hx("#555555")))]
+    cr, co, pc, labels = [list(x[r_[0]:r_[1] + 1]) for x in (cr, co, pc, labels)]
+    n = len(labels)
     tc = sum(x for x in cr if x is not None)
     td = sum(x for x in co if x is not None)
     overall = f"{td / tc * 100:.0f}%" if tc > 0 else "—"
@@ -535,10 +506,22 @@ def tasks_items(tasks, labels, inner_w):
         a_, b_, c_ = (wl, wb_, ws) if hl else (lb, bg, sm)
         return [Paragraph(esc(label), a_), Paragraph(esc(big), b_), Paragraph(esc(small), c_)]
 
+    if half:                                  # half-width card: smaller numbers, four boxes in one row
+        for sty in (bg, wb_):
+            sty.fontSize, sty.leading = 12, 14
     boxes = [[box(f"LATEST · {labels[-1].upper()}", "—" if latest is None else f"{latest:.0f}%", sub, True),
-              box("OVERALL COMPLETION", overall, f"{labels[0]} → {labels[-1]}")],
-             [box("TASKS CREATED", fnum(tc), "in the months shown"),
-              box("TASKS COMPLETED", fnum(td), "in the months shown")]]
+              box("OVERALL", overall, f"{labels[0]} → {labels[-1]}")],
+             [box("CREATED", fnum(tc), "tasks in the months shown"),
+              box("COMPLETED", fnum(td), "tasks in the months shown")]]
+    if half:
+        row = Table([[boxes[0][0], boxes[0][1], boxes[1][0], boxes[1][1]]], colWidths=[inner_w / 4] * 4, hAlign="LEFT")
+        row.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, hx(BORDER)), ("INNERGRID", (0, 0), (-1, -1), 0.4, hx(BORDER)),
+                                 ("BACKGROUND", (0, 0), (0, 0), hx(DGREEN)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                 ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                                 ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+        chart = ch_grouped(labels, [("Tasks created", LIGHT, cr), ("Tasks completed", GREEN, co)], w=3.6, h=0.95)
+        return [_img(chart, inner_w), Spacer(1, 3), row, Spacer(1, 3),
+                month_table(labels, [("Created", cr), ("Completed", co), ("Completion %", pc)], inner_w)]
     sw = inner_w * 0.34
     st_ = Table(boxes, colWidths=[sw / 2 - 2] * 2, hAlign="LEFT")
     st_.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, hx(BORDER)), ("INNERGRID", (0, 0), (-1, -1), 0.4, hx(BORDER)),
@@ -555,100 +538,89 @@ def tasks_items(tasks, labels, inner_w):
 
 
 def moves_items(moves, inner_w):
-    """Flowables for the 'Transfer & retention' card. moves = extras.moves_display(...) (plain strings)."""
-    tr, rt = moves["transfers"], moves["retentions"]
-    gap = 12
-    pw = (inner_w - gap) / 2
-    iw = pw - 20
-    ttl = ParagraphStyle("mvt", fontName=BOLD, fontSize=6.6, leading=8, textColor=hx(INK))
-    pill_on = ParagraphStyle("mvp", fontName=BOLD, fontSize=5.6, leading=7, textColor=colors.white, alignment=1)
-    pill_off = ParagraphStyle("mvq", parent=pill_on, textColor=hx("#5A635D"))
-    key = ParagraphStyle("mvk", fontName=BOLD, fontSize=5.6, leading=7, textColor=hx("#5A635D"))
-    small = ParagraphStyle("mvs", fontName=BOLD, fontSize=5.4, leading=7, textColor=hx("#5A635D"))
-    boxs = ParagraphStyle("mvb", fontName=BOLD, fontSize=8, leading=9.6, textColor=hx(INK))
-    boxw = ParagraphStyle("mvw", parent=boxs, textColor=colors.white)
-    lw = ParagraphStyle("mvl", fontName=BOLD, fontSize=5.4, leading=7, textColor=colors.white)
-    lk = ParagraphStyle("mvlk", parent=lw, textColor=hx("#5A635D"))
-    big = ParagraphStyle("mvd", fontName=BOLD, fontSize=10.5, leading=13, textColor=hx(INK))
-    bigw = ParagraphStyle("mvdw", parent=big, textColor=colors.white)
-    arrow = ParagraphStyle("mva", fontName=BOLD, fontSize=9, leading=11, textColor=hx("#5A635D"), alignment=1)
-    note = ParagraphStyle("mvn", fontName=FONT, fontSize=6.4, leading=8.2, textColor=hx("#555555"))
+    """Flowables for the 'Transfer & retention' timeline card. moves = extras.moves_display(...):
+    {'transferred', 'resigned', 'events': [{'kind', 'when', 'lines', 'note'}]} in date order."""
+    ev = moves["events"]
+    COL = {"resign": RED, "retain": GREEN, "transfer": DGREEN}
+    NAME = {"resign": "RESIGNED", "retain": "RETAINED", "transfer": "TRANSFERRED"}
+    pill_s = ParagraphStyle("tlp", fontName=BOLD, fontSize=5.8, leading=7, textColor=colors.white, alignment=1)
+    date_s = ParagraphStyle("tld", fontName=BOLD, fontSize=9.5, leading=11.5, textColor=hx(INK), alignment=1)
+    date_r = ParagraphStyle("tldr", parent=date_s, textColor=hx(RED))
+    sub_s = ParagraphStyle("tls", fontName=FONT, fontSize=6.6, leading=8.4, textColor=hx("#555555"), alignment=1)
+    note = ParagraphStyle("tln", fontName=FONT, fontSize=7, leading=9, textColor=hx("#555555"))
     tight = [("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
              ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]
 
-    def head(title, on, yes, no):
-        pw_ = 62
-        t = Table([[Paragraph(title, ttl), Paragraph(yes if on else no, pill_on if on else pill_off)]],
-                  colWidths=[iw - pw_, pw_])
-        t.setStyle(TableStyle(tight + [("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (1, 0), (1, 0), 2),
-                                       ("BOTTOMPADDING", (1, 0), (1, 0), 2),
-                                       ("BACKGROUND", (1, 0), (1, 0), hx(GREEN) if on else hx("#DFE7E1"))]))
+    def pill(text, color, w=64):
+        t = Table([[Paragraph(text, pill_s)]], colWidths=[w], hAlign="CENTER")
+        t.setStyle(TableStyle(tight + [("BACKGROUND", (0, 0), (-1, -1), hx(color)),
+                                       ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]))
         return t
 
-    left = [head("TRANSFERRED", bool(tr), "TRANSFERRED", "NOT TRANSFERRED"), Spacer(1, 6)]
-    if not tr:
-        left.append(Paragraph("No transfer on record for this BDM.", note))
-    for i, r in enumerate(tr):
-        if i:
-            left.append(Spacer(1, 6))
-        if r["date"]:
-            left += [Paragraph("REPORTED " + esc(r["date"].upper()), small), Spacer(1, 3)]
-        kw, aw = 38, 12
-        bw = (iw - kw - aw) / 2
-        rows = [[Paragraph("", key), Paragraph("FROM", small), "", Paragraph("TO", small)]]
-        for lab, a, b in (("PROFILE", r["profile_from"], r["profile_to"]), ("LOCATION", r["loc_from"], r["loc_to"])):
-            rows.append([Paragraph(lab, key), Paragraph(esc(a or "—"), boxs), Paragraph("→", arrow),
-                         Paragraph(esc(b or "—"), boxw)])
-        t = Table(rows, colWidths=[kw, bw, aw, bw])
-        sty = [("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
-               ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 1.5),
-               ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)]
-        for ri in (1, 2):
-            sty += [("BOX", (1, ri), (1, ri), 0.5, hx("#CFD8D0")), ("BACKGROUND", (3, ri), (3, ri), hx(DGREEN)),
-                    ("LEFTPADDING", (1, ri), (1, ri), 5), ("LEFTPADDING", (3, ri), (3, ri), 5),
-                    ("TOPPADDING", (1, ri), (3, ri), 4), ("BOTTOMPADDING", (1, ri), (3, ri), 4)]
-        t.setStyle(TableStyle(sty))
-        left.append(t)
+    # status pills, top right
+    st_items = [(("TRANSFERRED", DGREEN) if moves["transferred"] else ("NOT TRANSFERRED", "#DFE7E1"), 70)]
+    if moves["resigned"]:
+        st_items += [(("RESIGNED", RED), 56), (("RETAINED", GREEN), 56)]
+    else:
+        st_items += [(("NOT RESIGNED", "#DFE7E1"), 62)]
+    cells, widths = [], []
+    gapw = 4
+    for (txt, colr), w in st_items:
+        grey = colr == "#DFE7E1"
+        if cells:
+            cells.append("")
+            widths.append(gapw)
+        cells.append(Table([[Paragraph(txt, ParagraphStyle("sp", parent=pill_s,
+                                                            textColor=hx("#5A635D") if grey else colors.white))]],
+                           colWidths=[w], style=TableStyle(tight + [("BACKGROUND", (0, 0), (-1, -1), hx(colr)),
+                                                                   ("TOPPADDING", (0, 0), (-1, -1), 2),
+                                                                   ("BOTTOMPADDING", (0, 0), (-1, -1), 2)])))
+        widths.append(w)
+    status = Table([[""] + cells], colWidths=[max(10, inner_w - sum(widths))] + widths, hAlign="LEFT")
+    status.setStyle(TableStyle(tight))
+    out = [status, Spacer(1, 4)]
 
-    right = [head("RETAINED", bool(rt), "RETAINED", "NOT RESIGNED"), Spacer(1, 6)]
-    if not rt:
-        right.append(Paragraph("BDM Not Resigned", note))
-    for i, r in enumerate(rt):
-        if i:
-            right.append(Spacer(1, 6))
-        aw = 12
-        bw = (iw - aw) / 2
-        t = Table([[[Paragraph("DATE OF RESIGNATION", lk), Spacer(1, 2), Paragraph(esc(r["resigned"]), big)],
-                    Paragraph("→", arrow),
-                    [Paragraph("RETENTION DATE", lw), Spacer(1, 2), Paragraph(esc(r["retained"]), bigw)]]],
-                  colWidths=[bw, aw, bw])
-        t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("BOX", (0, 0), (0, 0), 0.5, hx("#CFD8D0")),
-                               ("BACKGROUND", (2, 0), (2, 0), hx(DGREEN)), ("LEFTPADDING", (0, 0), (0, 0), 6),
-                               ("LEFTPADDING", (2, 0), (2, 0), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
-                               ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
-        right.append(t)
-        if r.get("days") is not None:
-            right += [Spacer(1, 3), Paragraph(f"Retained {r['days']} day{'s' if r['days'] != 1 else ''} after the resignation date.", note)]
+    if not ev:
+        return out + [Paragraph("No transfer or resignation on record for this BDM.", note)]
 
-    def panel(items):
-        t = Table([[items]], colWidths=[pw])
-        t.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.5, hx(BORDER)), ("LEFTPADDING", (0, 0), (-1, -1), 10),
-                               ("RIGHTPADDING", (0, 0), (-1, -1), 10), ("TOPPADDING", (0, 0), (-1, -1), 8),
-                               ("BOTTOMPADDING", (0, 0), (-1, -1), 8), ("VALIGN", (0, 0), (-1, -1), "TOP")]))
-        return t
-
-    outer = Table([[panel(left), "", panel(right)]], colWidths=[pw, gap, pw], hAlign="LEFT")
-    outer.setStyle(TableStyle(tight + [("VALIGN", (0, 0), (-1, -1), "TOP")]))
-    return [outer]
+    per_row = 5
+    for r0 in range(0, len(ev), per_row):
+        row = ev[r0:r0 + per_row]
+        cw = inner_w / max(len(row), 3)
+        w_total = cw * len(row)
+        rows = [[], [], [], []]
+        for i, x in enumerate(row):
+            k = x["kind"]
+            line = Drawing(cw, 12)
+            x0 = cw / 2 if i == 0 else 0
+            x1 = cw / 2 if i == len(row) - 1 else cw
+            if x1 > x0:
+                line.add(PolyLine([x0, 7, x1, 7], strokeColor=hx("#C9D6CC"), strokeWidth=1.4))
+            line.add(Circle(cw / 2, 7, 5, fillColor=hx(COL[k]), strokeColor=None))
+            rows[0].append(line)
+            rows[1].append(Paragraph(esc(x["when"] or "Date not given"), date_r if k == "resign" else date_s))
+            rows[2].append(pill(NAME[k], COL[k]))
+            subs = [esc(x["note"])] if x["note"] else []
+            subs += [f"<b>{esc(a_)}</b> {esc(f_)} → {esc(t_)}" for a_, f_, t_ in x["lines"]]
+            rows[3].append(Paragraph("<br/>".join(subs), sub_s))
+        t = Table(rows, colWidths=[cw] * len(row), hAlign="LEFT")
+        t.setStyle(TableStyle(tight + [("VALIGN", (0, 0), (-1, -1), "TOP"), ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                                       ("LEFTPADDING", (0, 1), (-1, -1), 4), ("RIGHTPADDING", (0, 1), (-1, -1), 4),
+                                       ("TOPPADDING", (0, 1), (-1, 1), 3), ("TOPPADDING", (0, 2), (-1, 2), 3),
+                                       ("TOPPADDING", (0, 3), (-1, 3), 3), ("BOTTOMPADDING", (0, 3), (-1, 3), 2)]))
+        out += [t, Spacer(1, 4)]
+    return out
 
 
-def target_items(target, v, labels, inner_w):
+def target_items(target, v, labels, inner_w, half=False):
     """Flowables for the 'Target achievement by month' card, or None when there is nothing to show."""
     vals = list(target)     # Achievement % per month in view, None where missing (from extras.target_series)
-    got = [(i, x) for i, x in enumerate(vals) if x is not None]
-    if not got:
+    r_ = _span(vals)                                  # chart runs from its first month with a value to its last
+    if r_ is None:
         return [Paragraph("No achievement data for this BDM in the selected period.",
                           ParagraphStyle("na2", fontName=FONT, fontSize=7, leading=9, textColor=hx("#555555")))]
+    vals, labels, months = [list(x[r_[0]:r_[1] + 1]) for x in (vals, labels, v.months)]
+    got = [(i, x) for i, x in enumerate(vals) if x is not None]
     latest = vals[-1]
     prev = vals[-2] if len(vals) > 1 else None
     sub = f"{latest - prev:+.0f} pts vs previous month" if latest is not None and prev is not None else ""
@@ -668,10 +640,20 @@ def target_items(target, v, labels, inner_w):
         a_, b_, c_ = (wl, wb_, ws) if hl else (lb, bg, sm)
         return [Paragraph(esc(label), a_), Paragraph(esc(big), b_), Paragraph(esc(small), c_)]
 
+    if half:
+        for sty in (bg, wb_):
+            sty.fontSize, sty.leading = 12, 14
     boxes = [[box(f"LATEST · {labels[-1].upper()}", "—" if latest is None else f"{latest:.0f}%", sub, True),
-              box("BEST MONTH", f"{bv:.0f}%", mfmt(v.months[bi]))],
-             [box("AVERAGE", f"{avg:.0f}%", f"{mfmt(v.months[f0], '%b')} → {mfmt(v.months[l0])}"),
-              box("MONTHS ON TARGET", f"{on_t} of {len(got)}", "at 100% or more")]]
+              box("BEST MONTH", f"{bv:.0f}%", mfmt(months[bi]))],
+             [box("AVERAGE", f"{avg:.0f}%", f"{mfmt(months[f0], '%b')} → {mfmt(months[l0])}"),
+              box("ON TARGET", f"{on_t} of {len(got)}", "months at 100% or more")]]
+    if half:
+        row = Table([[boxes[0][0], boxes[0][1], boxes[1][0], boxes[1][1]]], colWidths=[inner_w / 4] * 4, hAlign="LEFT")
+        row.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, hx(BORDER)), ("INNERGRID", (0, 0), (-1, -1), 0.4, hx(BORDER)),
+                                 ("BACKGROUND", (0, 0), (0, 0), hx(DGREEN)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                 ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                                 ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+        return [_img(ch_target(labels, vals, w=3.6, h=1.3), inner_w), Spacer(1, 3), row]
     sw = inner_w * 0.34
     st_ = Table(boxes, colWidths=[sw / 2 - 2] * 2, hAlign="LEFT")
     st_.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.4, hx(BORDER)), ("INNERGRID", (0, 0), (-1, -1), 0.4, hx(BORDER)),
@@ -691,9 +673,9 @@ def target_items(target, v, labels, inner_w):
     return out
 
 
-def _paginate(flowables, FW, FH):
+def _paginate(flowables, FW, FH, cap=None):
     """Split a long run of flowables into pages by measured height (headings stay with what follows)."""
-    cap = FH * 1.03
+    cap = cap or FH * 1.03
 
     def hgt(f):
         try:
@@ -726,13 +708,32 @@ def _paginate(flowables, FW, FH):
     return pages
 
 
+def _fit_pages(flowables, FW, FH, max_pages=3):
+    """Pack the whole report into at most `max_pages` pages: fill each page, and allow a few percent of
+    shrink (KeepInFrame) only as far as needed to make everything fit."""
+    cap = FH
+    pages = _paginate(flowables, FW, FH, cap)
+    while len(pages) > max_pages and cap < FH * 1.6:
+        cap *= 1.02
+        pages = _paginate(flowables, FW, FH, cap)
+    if os.environ.get("PDF_DEBUG"):
+        tot = sum(sum(f.wrap(FW, FH * 20)[1] for f in pg) for pg in pages)
+        print("FH", round(FH), "total", round(tot), "ratio", round(tot / FH, 2), "cap", round(cap / FH, 2),
+              "page heights", [round(sum(f.wrap(FW, FH * 20)[1] for f in pg)) for pg in pages])
+    return pages
+
+
 # ------------------------------------------------------------------ main entry
 def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto="",
-                        awards=None, target=None, tasks=None, moves=None) -> bytes:
+                        awards=None, target=None, tasks=None, moves=None, show_leave=True,
+                        present=None, branch_mapped=None) -> bytes:
     """Return the PDF (bytes) for the BDM view `v`.
 
     awards: extras.awards_for(...) -> [(category title, [month chips])]; target: extras.target_series(...) -> [% per month].
-    None = file not uploaded (section left out). When given, the BDM of the Month cards and the Target achievement chart are added under the profile card."""
+    None = file not uploaded (section left out). When given, the BDM of the Month cards and the Target achievement chart are added under the profile card.
+    present / branch_mapped: one number per month in view, read from the Data file's own Data Month (None entries =
+    no value). present=None leaves Present out of Attendance; branch_mapped=None falls back to the scoring view.
+    Every card is drawn over its own month window: first month with a value to last month with a value."""
     qmarks = qmarks or {}
     st = _styles()
     PW, PH = A4                       # portrait
@@ -745,7 +746,7 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
     IN = lambda w: w - 12                 # inner width of a card  # noqa: E731
 
     n = len(v.months)
-    wide = n > 8                      # many months: full-width parameter cards, every value labelled
+    wide = False                      # the report is always packed into 3 pages: two cards per row
     _SIZE.update(w=7.2 if wide else CHART_W, h=1.75 if wide else CHART_H, wide=wide)
     labels = list(v.labels)
     last = n - 1
@@ -780,15 +781,26 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
                 + f' &nbsp;<font color="#888888" size="6">{esc(tag)}</font>')
         return [Paragraph(head, st["ct"]), Spacer(1, 3)] + items
 
-    def summary(items, nd=0):
-        if n < 2:
+    def summary(lab, items, nd=0):
+        """First -> last value of each series inside the card's own window."""
+        if len(lab) < 2:
             return Spacer(1, 1)
         parts = []
         for name, vals in items:
             a = fnum(vals[0], nd) if vals[0] is not None else "—"
             b = fnum(vals[-1], nd) if vals[-1] is not None else "—"
             parts.append(f"{esc(name)} {a} → {b}")
-        return P(f"{esc(labels[0])} → {esc(labels[-1])}: &nbsp;" + " · ".join(parts))
+        return P(f"{esc(lab[0])} → {esc(lab[-1])}: &nbsp;" + " · ".join(parts))
+
+    def win(*series):
+        """One card's month window -> (labels, [series cut to it], (lo, hi)); (None, None, None) if no values."""
+        r = _span(*series)
+        if r is None:
+            return None, None, None
+        return labels[r[0]:r[1] + 1], [list(x[r[0]:r[1] + 1]) for x in series], r
+
+    def none_p():
+        return [P("No data for this card in the selected months.")]
 
     story = []
 
@@ -817,9 +829,9 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
     ]
     grid = Table(grid_data, colWidths=[112, 112, 112], hAlign="LEFT")
     grid.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                              ("BOTTOMPADDING", (0, 0), (-1, -1), 4), ("TOPPADDING", (0, 0), (-1, -1), 0)]))
+                              ("BOTTOMPADDING", (0, 0), (-1, -1), 2), ("TOPPADDING", (0, 0), (-1, -1), 0)]))
     left = [P(esc(str(LR["designation"]).upper()), "pill"), Spacer(1, 2),
-            P(esc(S.strip_id(v.name)), "nm"), Spacer(1, 6), grid]
+            P(esc(S.strip_id(v.name)), "nm"), Spacer(1, 3), grid]
 
     score_txt = f"{round(s_last):.0f}" if isnum(s_last) else "—"
     vs_prev = ""
@@ -852,36 +864,38 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
     nest.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
                               ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
                               ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
-    prof = Table([[left, mid], [nest, ""]], colWidths=[LW, 150])
-    prof.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("BOX", (0, 0), (-1, -1), 0.6, hx(BORDER)),
+    rows_ = [[left, mid], [nest, ""]]
+    extra_sty = []
+    if awards:                                   # BDM of the Month badges, right under the score
+        rows_.append([[P("BDM OF THE MONTH", "lbl"), Spacer(1, 3), badges_strip(awards, FW - 20)], ""])
+        extra_sty = [("SPAN", (0, 2), (1, 2)), ("LINEABOVE", (0, 2), (1, 2), 0.4, hx(BORDER))]
+    prof = Table(rows_, colWidths=[LW, 150])
+    prof.setStyle(TableStyle(extra_sty + [("VALIGN", (0, 0), (-1, -1), "TOP"), ("BOX", (0, 0), (-1, -1), 0.6, hx(BORDER)),
                               ("SPAN", (1, 0), (1, 1)), ("BACKGROUND", (1, 0), (1, 1), hx(DGREEN)),
                               ("LINEABOVE", (0, 1), (0, 1), 0.4, hx(BORDER)),
                               ("LEFTPADDING", (0, 0), (-1, -1), 10), ("RIGHTPADDING", (0, 0), (-1, -1), 10),
-                              ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 8)]))
+                              ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
     story += [prof]
 
-    big = tasks is not None or moves is not None   # many extra sections -> the 01 section starts page 2
-    extra = awards is not None or target is not None or big
-    if awards is not None:
-        story += [P("BDM OF THE MONTH ACHIEVEMENTS", "sec"), Spacer(1, 2)]
-        aw = awards_block(awards, FW, GAP)
-        story += aw if isinstance(aw, list) else [aw, Spacer(1, GAP)]
+    # ---------------------------------------------------------------- corporate tasks | target, then the timeline
+    pair_ok = tasks is not None and target is not None          # both present: two half-width cards in one row
+    tk_card = tg_card = None
     if tasks is not None:
-        story += [Spacer(1, 2), P("CORPORATE TASKS", "sec"), Spacer(1, 2),
-                  cards_row([card("Corporate tasks", "TASKS CREATED VS COMPLETED · EACH MONTH ON ITS OWN",
-                                  tasks_items(tasks, labels, IN(FW)))], [FW])]
+        tk_card = card("Corporate tasks", "CREATED VS COMPLETED",
+                       tasks_items(tasks, labels, IN(HALF if pair_ok else FW), pair_ok))
     if target is not None:
-        story += [Spacer(1, 2), P("TARGET ACHIEVEMENT BY MONTH", "sec"), Spacer(1, 2),
-                  cards_row([card("Target achievement by month", "% OF MONTHLY TARGET · EACH MONTH ON ITS OWN",
-                                  target_items(target, v, labels, IN(FW)))], [FW])]
-
-    mv_story = []
+        tg_card = card("Target achievement by month", "% OF MONTHLY TARGET",
+                       target_items(target, v, labels, IN(HALF if pair_ok else FW), pair_ok))
+    if pair_ok:
+        story += [Spacer(1, GAP), cards_row([tk_card, tg_card], [HALF, HALF])]
+    else:
+        for c_ in (tk_card, tg_card):
+            if c_ is not None:
+                story += [Spacer(1, GAP), cards_row([c_], [FW])]
     if moves is not None:
-        mv_story = [Spacer(1, 2), P("TRANSFER & RETENTION", "sec"), Spacer(1, 2),
-                    cards_row([card("Transfer & retention", "PROFILE · LOCATION · RESIGNATION",
-                                    moves_items(moves, IN(FW)))], [FW]), Spacer(1, GAP)]
-        if tasks is None:          # room on page 1: the card sits under the target chart
-            story += mv_story
+        story += [Spacer(1, GAP), cards_row([card("Transfer & retention", "IN DATE ORDER",
+                                                  moves_items(moves, IN(FW)))], [FW])]
+    story.append(Spacer(1, GAP))
 
     # ---------------------------------------------------------------- 01 at a glance
     first_lbl = mfmt(v.months[0], "%b %Y" if v.months[0].year != v.months[-1].year else "%b")
@@ -892,7 +906,7 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
     WA, WB = FW, FW
 
     def stat(lbl, val, sub):
-        return [P(esc(lbl), "lbl"), P(fnum(val, 1), "big"), P(esc(sub), "note")]
+        return [P(esc(lbl), "lbl"), P(fnum(val, 1), "big2"), P(esc(sub), "note")]
 
     d_prev = f"{s_last - s_prev:+.1f} vs previous month" if isnum(s_last) and isnum(s_prev) else ""
     stats = Table([[stat("FIRST MONTH", s_first, mfmt(v.months[first_i]) if first_i is not None else ""),
@@ -902,41 +916,32 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
                   colWidths=[IN(WA) / 4] * 4, hAlign="LEFT")
     stats.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 2),
                                ("BACKGROUND", (1, 0), (1, 0), hx("#eef7ee"))]))
+    lab, cs, _ = win(scores)
     cardA = card("Performance score by month", "out of 100 · each month scored on its own",
-                 [_img(ch_score(labels, scores), IN(WA)), Spacer(1, 3), stats])
+                 ([_img(ch_score(lab, cs[0]), IN(WA))] if lab else none_p()) + [Spacer(1, 3), stats])
 
     leads, opps, won = col("leads"), col("opps"), col("won")
+    lpend, gross, wbs = col("leads_pending"), col("gross"), col("waybills")
     tl, to_, tw = (sum(x for x in s if x is not None) for s in (leads, opps, won))
+    lab, cs, r = win(leads, opps, won, lpend, gross)
+    span_txt = f"{esc(mfmt(v.months[r[0]]))} – {esc(mfmt(v.months[r[1]]))}" if r else f"{esc(first_lbl)} – {esc(last_lbl)}"
     cardB = card("Sales performance", "LEADS → OPPS → WON", [
         _img(ch_funnel([("Leads created", tl, DGREEN), ("Opportunities", to_, MID), ("Closed won", tw, LIGHT)]),
              IN(WB) * 0.7),
-        P(f"Total for {esc(first_lbl)} – {esc(last_lbl)}"), Spacer(1, 3),
-        month_table(labels, [("Leads created", leads), ("Opportunities", opps), ("Closed won", won),
-                             ("Leads pending > 1 mo", col("leads_pending")), ("Gross sales (₹ L)", col("gross"))],
-                    IN(WB)),
-    ])
-    if wide:    # pages are split automatically (by measured height) at the end
-        if mv_story and tasks is not None:
-            story[story.index(sec01):story.index(sec01)] = mv_story
-        story += [cards_row([cardA], [WA]), Spacer(1, GAP), cards_row([cardB], [WB])]
-    elif big:     # profile + extras fill page 1; the 01 section starts page 2
-        _i = story.index(sec01)
-        story.insert(_i, PB)
-        if mv_story and tasks is not None:     # tasks fill page 1, so transfer & retention opens page 2
-            story[_i + 1:_i + 1] = mv_story
-        story += [cards_row([cardA], [WA]), Spacer(1, GAP), cards_row([cardB], [WB])]
-    elif extra:  # extra sections push the rest of page 1 onto page 2
-        story += [cards_row([cardA], [WA]), PB, cards_row([cardB], [WB])]
-    else:
-        story += [cards_row([cardA], [WA]), Spacer(1, GAP), cards_row([cardB], [WB])]
+        P(f"Total for {span_txt}"), Spacer(1, 3)]
+        + ([month_table(lab, [("Leads created", cs[0]), ("Opportunities", cs[1]), ("Closed won", cs[2]),
+                              ("Leads pending > 1 mo", cs[3]), ("Gross sales (₹ L)", cs[4])], IN(WB))]
+           if lab else none_p()))
+    story += [cards_row([cardA], [WA]), Spacer(1, GAP), cards_row([cardB], [WB])]
 
     # customer portfolio
     cm = col("cust_mapped")
     sv, sn = col("sales_met"), col("sales_notmet")
-    gross, wbs = col("gross"), col("waybills")
     W1 = 140
     W2 = (FW - W1 - 2 * GAP) / 2
-    earlier = "  ·  ".join(f"{labels[i]} {fnum(cm[i])}" for i in range(n - 1)) if n > 1 else ""
+    r_cm = _span(cm)
+    earlier = ("  ·  ".join(f"{labels[i]} {fnum(cm[i])}" for i in range(r_cm[0], n - 1))
+               if r_cm is not None and n > 1 else "")
     port = card("Customer portfolio", "", [
         P("Customers mapped to this BDM, their sales and waybills"), Spacer(1, 4),
         P(f"CUSTOMERS MAPPED · {esc(mfmt(v.months[last], '%b').upper())}", "lbl"),
@@ -945,30 +950,26 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
         P("—" if gross[-1] is None else "₹" + esc(fnum(gross[-1], 1)) + " L", "val"), Spacer(1, 3),
         P(f"WAYBILLS · {esc(mfmt(v.months[last], '%b').upper())}", "lbl"), P(fnum(wbs[-1]), "val"),
     ])
-    sales_c = card("Sales from mapped customers (₹ lacs)", "", [
-        _img(ch_stack(labels, [("Customers met", GREEN, sv), ("Customers not met", LIGHT, sn)]), IN(W2))])
-    wb_c = card("Waybills from mapped customers", "", [
-        _img(ch_line(labels, wbs, "Total waybills", INK, 0), IN(W2))])
-    if wide:   # charts need room for every month: portfolio + sales chart, then waybills full width
-        W2w = FW - W1 - GAP
-        sales_c = card("Sales from mapped customers (₹ lacs)", "", [
-            _img(ch_stack(labels, [("Customers met", GREEN, sv), ("Customers not met", LIGHT, sn)], nd=1), IN(W2w))])
-        wb_c = card("Waybills from mapped customers", "", [
-            _img(ch_line(labels, wbs, "Total waybills", INK, 0), IN(FW))])
-        story += [Spacer(1, GAP), cards_row([port, sales_c], [W1, W2w]), Spacer(1, GAP), cards_row([wb_c], [FW])]
-    else:
-        story += [Spacer(1, GAP), cards_row([port, sales_c, wb_c], [W1, W2, W2])]
+    lab, cs, _ = win(sv, sn)
+    sales_c = card("Sales from mapped customers (₹ lacs)", "",
+                   [_img(ch_stack(lab, [("Customers met", GREEN, cs[0]), ("Customers not met", LIGHT, cs[1])]), IN(W2))]
+                   if lab else none_p())
+    lab, cs, _ = win(wbs)
+    wb_c = card("Waybills from mapped customers", "",
+                [_img(ch_line(lab, cs[0], "Total waybills", INK, 0), IN(W2))] if lab else none_p())
+    story += [Spacer(1, GAP), cards_row([port, sales_c, wb_c], [W1, W2, W2])]
 
     # ---------------------------------------------------------------- 02 parameters
-    story += ([] if (wide or (extra and not big)) else [PB]) + [P("02 · THE REVIEW PARAMETERS, MONTH BY MONTH", "sec"),
+    story += [P("02 · THE REVIEW PARAMETERS, MONTH BY MONTH", "sec"),
               P("Every number for each month in view", "sech")]
 
-    ontime, half, absent = col("ontime"), col("half"), col("absent")
+    ontime, absent, leave = col("ontime"), col("absent"), col("leave")
     lac, qual, jour = col("lac"), col("quality"), col("journeys")
     met, vis = col("cust_met"), col("visits")
     pend, subm = col("pending"), col("submission")
     esc_, appt, pick_ = col("esc"), col("appt"), col("pickup")
-    bm, bv = col("branches_mapped"), col("branch_visits")
+    bm = branch_mapped if branch_mapped is not None else col("branches_mapped")   # Branch Mapped from the Data file
+    bv = col("branch_visits")
     wi = IN(FW) if wide else IN(HALF)
 
     def pair(left_card, right_card):
@@ -978,54 +979,60 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
         story.append(cards_row([left_card, right_card], [HALF, HALF]))
         story.append(Spacer(1, GAP))
 
-    pair(card("Attendance", "STACKED DAYS", [
-        _img(ch_stack(labels, [("On-time days", GREEN, ontime), ("Half days", LIGHT, half),
-                               ("Absent days", INK, absent)]), wi),
-        month_table(labels, [("On-time", ontime), ("Half days", half), ("Absent", absent)], wi),
-        Spacer(1, 2), summary([("on-time", ontime), ("half days", half), ("absent", absent)])],
-        flagged("attendance", "late", "timing", "absent")),
-         card("Field Activity", "COLUMNS + LINES", [
-             _img(ch_bars_line(labels, [("Journeys", GREEN, jour), ("Quality events", LIGHT, qual)],
-                               "Log a Call", lac), wi),
-             month_table(labels, [("Journeys", jour), ("Log a Call", lac), ("Quality", qual)], wi),
-             Spacer(1, 2), summary([("journeys", jour), ("Log a Call", lac), ("quality events", qual)])],
-              flagged("log a call", "quality", "journey")))
+    # Attendance: Present, On time, Leave, Absent (Half days are no longer shown). Present includes the on-time
+    # days, so the four are drawn side by side, not stacked.
+    att = ([("Present", GREEN, present)] if present is not None and any(isnum(x) for x in present) else []) \
+        + [("On time", LIGHT, ontime)] \
+        + ([("Leave", GREY, leave)] if show_leave else []) + [("Absent", INK, absent)]
+    lab, cs, _ = win(*[s for *_, s in att])
+    att_items = none_p() if not lab else (
+        [_img(ch_grouped(lab, [(nm, c, s) for (nm, c, _), s in zip(att, cs)]), wi),
+         month_table(lab, [(nm, s) for (nm, _, _), s in zip(att, cs)], wi),
+         Spacer(1, 2), summary(lab, [(nm.lower() if nm != "On time" else "on-time", s)
+                                     for (nm, _, _), s in zip(att, cs)])]
+        + ([P("Leave is shown for information; it is not counted in working days or in the score.")]
+           if show_leave else []))
+    lab, cs, _ = win(jour, qual, lac)
+    field_items = none_p() if not lab else [
+        _img(ch_bars_line(lab, [("Journeys", GREEN, cs[0]), ("Quality events", LIGHT, cs[1])],
+                          "Log a Call", cs[2]), wi),
+        month_table(lab, [("Journeys", cs[0]), ("Log a Call", cs[2]), ("Quality", cs[1])], wi),
+        Spacer(1, 2), summary(lab, [("journeys", cs[0]), ("Log a Call", cs[2]), ("quality events", cs[1])])]
+    pair(card("Attendance", "DAYS PER MONTH", att_items, flagged("attendance", "late", "timing", "absent")),
+         card("Field Activity", "COLUMNS + LINES", field_items, flagged("log a call", "quality", "journey")))
 
-    pair(card("Customers Mapped & Visited", "MET VS MAPPED", [
-        _img(ch_grouped(labels, [("Mapped", LIGHT, cm), ("Met", GREEN, met)]), wi),
-        month_table(labels, [("Met", met), ("Mapped", cm), ("Visits", vis)], wi),
-        Spacer(1, 2), summary([("customers met", met), ("mapped", cm)])],
-        flagged("customer visit", "customer")),
-         card("Submission & Pending Tasks", "COLUMNS + LINE", [
-             _img(ch_bars_line(labels, [("Pending general tasks", INK, pend)],
-                               "Submission tasks completed", subm, GREEN), wi),
-             month_table(labels, [("Pending", pend), ("Submission", subm)], wi),
-             Spacer(1, 2), summary([("pending", pend), ("submission tasks", subm)])],
-              flagged("task")))
+    lab, cs, _ = win(met, cm, vis)
+    cust_items = none_p() if not lab else [
+        _img(ch_grouped(lab, [("Mapped", LIGHT, cs[1]), ("Met", GREEN, cs[0])]), wi),
+        month_table(lab, [("Met", cs[0]), ("Mapped", cs[1]), ("Visits", cs[2])], wi),
+        Spacer(1, 2), summary(lab, [("customers met", cs[0]), ("mapped", cs[1])])]
+    lab, cs, _ = win(pend, subm)
+    sub_items = none_p() if not lab else [
+        _img(ch_bars_line(lab, [("Pending general tasks", INK, cs[0])], "Submission tasks completed", cs[1], GREEN), wi),
+        month_table(lab, [("Pending", cs[0]), ("Submission", cs[1])], wi),
+        Spacer(1, 2), summary(lab, [("pending", cs[0]), ("submission tasks", cs[1])])]
+    pair(card("Customers Mapped & Visited", "MET VS MAPPED", cust_items, flagged("customer visit", "customer")),
+         card("Submission & Pending Tasks", "COLUMNS + LINE", sub_items, flagged("task")))
 
-    if extra and not big and not wide:
-        story.append(PB)
-    pair(card("Waybill Escalations", "TREND LINE", [
-        _img(ch_line(labels, esc_, "Escalations", INK, 0), wi),
-        month_table(labels, [("Escalations", esc_)], wi), Spacer(1, 2), summary([("escalations", esc_)])],
-        flagged("escalation")),
-         card("Branches Mapped & Visited", "VISITED VS MAPPED", [
-             _img(ch_grouped(labels, [("Mapped", GREY, [None if not has_row(i) else bm[i] for i in range(n)]),
-                                      ("Visited", GREEN, [None if not has_row(i) else bv[i] for i in range(n)])]), wi),
-             month_table(labels, [("Visits", bv), ("Mapped", bm)], wi),
-             Spacer(1, 2), summary([("branch visits", bv), ("mapped", bm)])],
-              flagged("branch")))
-
-    if (big or not extra) and not wide:
-        story.append(PB)
-    pair(card("Appointment Delivery", "TREND LINE", [
-        _img(ch_line(labels, appt, "Appointment deliveries", INK, 0), wi),
-        month_table(labels, [("Deliveries", appt)], wi), Spacer(1, 2),
-        summary([("appointment deliveries", appt)])], flagged("appointment")),
-         card("Pickup Request", "LOLLIPOP", [
-             _img(ch_lollipop(labels, pick_, "Pickup requests raised"), wi),
-             month_table(labels, [("Pickups", pick_)], wi), Spacer(1, 2),
-             summary([("pickup requests", pick_)])], flagged("pickup")))
+    # Waybill escalations + appointment delivery + pickup requests: ONE combo chart
+    # (appointments and pickups as columns, escalations as the line floating above them).
+    lab, cs, _ = win(esc_, appt, pick_)
+    combo_items = none_p() if not lab else [
+        _img(ch_bars_line(lab, [("Appointment deliveries", GREEN, cs[1]), ("Pickup requests", LIGHT, cs[2])],
+                          "Waybill escalations", cs[0]), wi),
+        month_table(lab, [("Escalations", cs[0]), ("Appointments", cs[1]), ("Pickups", cs[2])], wi),
+        Spacer(1, 2), summary(lab, [("escalations", cs[0]), ("appointment deliveries", cs[1]),
+                                    ("pickup requests", cs[2])])]
+    bm_c = [None if not has_row(i) else bm[i] for i in range(n)]
+    bv_c = [None if not has_row(i) else bv[i] for i in range(n)]
+    lab, cs, _ = win(bm_c, bv_c)
+    br_items = none_p() if not lab else [
+        _img(ch_grouped(lab, [("Mapped", GREY, cs[0]), ("Visited", GREEN, cs[1])]), wi),
+        month_table(lab, [("Visits", cs[1]), ("Mapped", cs[0])], wi),
+        Spacer(1, 2), summary(lab, [("branch visits", cs[1]), ("mapped", cs[0])])]
+    pair(card("Escalations, Appointments & Pickups", "COMBO", combo_items,
+              flagged("escalation", "appointment", "pickup")),
+         card("Branches Mapped & Visited", "VISITED VS MAPPED", br_items, flagged("branch")))
 
     # quest + undelivered
     def short_q(r):
@@ -1036,19 +1043,26 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
         val = qmarks.get((v.id, v.months[i]))
         qm.append(None if (not has_row(i) or val is None or pd.isna(val)) else min(1, float(val)))
         qres.append("" if not has_row(i) else str(v.rows[i]["quest_result"]).strip())
+    lab, cs, _ = win([1.0 if (qm[i] is not None or qres[i]) else None for i in range(n)])
+    if lab:
+        r_q = _span([1.0 if (qm[i] is not None or qres[i]) else None for i in range(n)])
+        qm_w, qres_w = [list(s[r_q[0]:r_q[1] + 1]) for s in (qm, qres)]
+        quest_items = [
+            _img(ch_quest(lab, qm_w, [short_q(r) for r in qres_w] if len(lab) > 6 else qres_w), wi),
+            text_table(lab, "Result", [short_q(r) if len(lab) > 6 else (r or "No quest") for r in qres_w], wi),
+            Spacer(1, 2),
+            P('Qualified, Not Qualified or Not Attended, with the marks scored. "No quest" = no result in the '
+              'Quest sheet for that month.' + (' Short forms: Qual. = Qualified, Not Q. = Not Qualified, N/A = Not Attended, – = no quest.' if len(lab) > 6 else ''))]
+    else:
+        quest_items = none_p()
     und_v = col("undelivered")
-    pair(card("Excellence Quest", "QUEST MARKS", [
-        _img(ch_quest(labels, qm, [short_q(r) for r in qres] if n > 6 else qres), wi),
-        text_table(labels, "Result", [short_q(r) if n > 6 else (r or "No quest") for r in qres], wi),
-        Spacer(1, 2),
-        P('Qualified, Not Qualified or Not Attended, with the marks scored. "No quest" = no result in the '
-          'Quest sheet for that month.' + (' Short forms: Qual. = Qualified, Not Q. = Not Qualified, N/A = Not Attended, – = no quest.' if n > 6 else ''))],
-        flagged("quest")),
-         card("Undelivered", "WAYBILLS", [
-             _img(ch_grouped(labels, [("Undelivered waybills", INK, und_v)]), wi),
-             month_table(labels, [("Waybills", und_v)], wi), Spacer(1, 2),
-             P("Snapshot for the month it was taken (Undelivered sheet). Not in the snapshot = 0.")],
-              flagged("undelivered")))
+    lab, cs, _ = win(und_v)
+    und_items = none_p() if not lab else [
+        _img(ch_grouped(lab, [("Undelivered waybills", INK, cs[0])]), wi),
+        month_table(lab, [("Waybills", cs[0])], wi), Spacer(1, 2),
+        P("Snapshot for the month it was taken (Undelivered sheet). Not in the snapshot = 0.")]
+    pair(card("Excellence Quest", "QUEST MARKS", quest_items, flagged("quest")),
+         card("Undelivered", "WAYBILLS", und_items, flagged("undelivered")))
 
     # ---------------------------------------------------------------- 03 review notes
     ttl1 = ("FIRST REVIEW" if v.first_review is None
@@ -1065,18 +1079,8 @@ def build_dashboard_pdf(v, *, S, rules, qmarks=None, area_type="—", data_upto=
                         [HALF, HALF])]
 
     # ---------------------------------------------------------------- build (portrait A4, 3 pages; 3 pages also with the new sections)
-    chunks, cur = [], []
-    for f in story:
-        if isinstance(f, str) and f == PB:
-            chunks.append(cur)
-            cur = []
-        else:
-            cur.append(f)
-    chunks.append(cur)
-    if wide:
-        chunks = [pg for ch in chunks for pg in _paginate(ch, FW, FH)]
-    else:
-        chunks = chunks[:4]
+    flat = [f for f in story if not (isinstance(f, str) and f == PB)]
+    chunks = _fit_pages(flat, FW, FH, 3)
     story = []
     for k, ch in enumerate(chunks):
         if k:
